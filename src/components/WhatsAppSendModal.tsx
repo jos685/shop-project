@@ -359,7 +359,7 @@ const handleSendImage = async () => {
                   ref={captureRef}
                   style={{
                     width: isMobile ? 360 : 400,
-                    background: theme.bg.card,
+                    background: "#ffffff",
                   }}
                 >
                   <ReceiptCard data={data} biz={biz} theme={theme} isMobile={isMobile} compact />

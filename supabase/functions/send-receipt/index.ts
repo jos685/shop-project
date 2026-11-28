@@ -1,3 +1,4 @@
+// supabase/functions/send-receipt/index.ts
 // @ts-nocheck — Deno runtime, not Node. VS Code can't resolve deno.land URLs.
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 
@@ -5,6 +6,8 @@ const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
+
+const DIV = "------------"; // plain ASCII: keeps the SMS in cheap GSM-7 encoding
 
 function normalizePhone(raw: string): string | null {
   const digits = raw.replace(/\D/g, "");
@@ -14,22 +17,35 @@ function normalizePhone(raw: string): string | null {
   return null;
 }
 
+// Supabase edge functions run in UTC, so format explicitly in Nairobi time.
 function formatDateTime(d: Date): string {
-  const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-  const day   = d.getDate();
-  const month = months[d.getMonth()];
-  const year  = d.getFullYear();
-  const h24   = d.getHours();
-  const min   = String(d.getMinutes()).padStart(2, "0");
-  const ampm  = h24 >= 12 ? "PM" : "AM";
-  const h12   = String(h24 % 12 || 12).padStart(2, "0");
-  return `${day} ${month} ${year}, ${h12}:${min} ${ampm}`;
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Africa/Nairobi",
+    day: "numeric", month: "short", year: "numeric",
+    hour: "2-digit", minute: "2-digit", hour12: true,
+  }).formatToParts(d);
+  const get = (t: string) => parts.find(p => p.type === t)?.value ?? "";
+  return `${get("day")} ${get("month")} ${get("year")}, ${get("hour")}:${get("minute")} ${get("dayPeriod").toUpperCase()}`;
 }
+
+// Characters outside GSM-7 (×, –, —, curly quotes, box lines, emoji) switch the
+// whole SMS to UCS-2, which fits only 70 characters per segment instead of 160.
+function gsmSafe(s: string): string {
+  return String(s ?? "")
+    .replace(/[×✕]/g, "x")
+    .replace(/[–—─]/g, "-")
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/[^\x20-\x7E\n]/g, "");
+}
+
+const money = (n: unknown) => `KSh ${Number(n ?? 0).toLocaleString("en-KE")}`;
 
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
 
   try {
+    const body = await req.json();
     const {
       phone,
       business_name,
@@ -38,12 +54,21 @@ serve(async (req) => {
       total_amount,
       payment_method,
       mpesa_ref,
-      initial_payment,   // credit: amount paid upfront / so far
-      paid_so_far,       // credit_payment: cumulative total paid after this payment
-      balance_due,       // credit: remaining balance
-      customer_name,     // credit: customer name
-      message_type,      // "credit_sale" | "credit_statement" | "credit_payment" | undefined (regular)
-    } = await req.json();
+      customer_name,
+      message_type,        // "credit_sale" | "credit_statement" | "credit_payment" | undefined
+      created_at,          // ISO string, set for backdated sales
+      receipt_ref,         // e.g. "TXN-AB12CD34", same reference as the on-screen receipt
+      location,            // shop location, e.g. "Kimathi Street, Nairobi"
+      contact_phone,       // shop contact number shown in the footer
+      footer_note,         // short business-type note
+      discount_total,
+      paid_so_far,         // credit_payment: cumulative total paid after this payment
+    } = body;
+
+    // The app sends amount_paid / balance_owed; older callers sent
+    // initial_payment / balance_due. Accept both.
+    const paidNow = Number(body.initial_payment ?? body.amount_paid ?? 0);
+    const balance = Number(body.balance_due ?? body.balance_owed ?? total_amount ?? 0);
 
     const normalized = normalizePhone(phone ?? "");
     if (!normalized) {
@@ -53,104 +78,113 @@ serve(async (req) => {
       );
     }
 
-    const itemLines = ((items ?? []) as { name: string; quantity: number; unit_price: number; total: number }[])
-      .map(i => `${i.name} x${i.quantity} - KSh ${Number(i.total).toLocaleString()}`)
+    const when = created_at && !isNaN(Date.parse(created_at)) ? new Date(created_at) : new Date();
+    const dateStr = formatDateTime(when);
+
+    const itemLines = ((items ?? []) as { name: string; quantity: number; total: number }[])
+      .map(i => `${i.name} x${i.quantity} - ${money(i.total)}`)
       .join("\n");
 
-    const dateStr = formatDateTime(new Date());
-    const isCredit    = payment_method === "credit" || message_type === "credit_sale" || message_type === "credit_statement";
     const isStatement = message_type === "credit_statement";
     const isPayment   = message_type === "credit_payment";
+    const isCredit    = payment_method === "credit" || message_type === "credit_sale" || isStatement;
 
-    let message: string;
+    const biz = business_name || "us";
+    const footer: string[] = [];
+    if (footer_note) footer.push(footer_note);
+    if (location && contact_phone) footer.push(`We are located at ${location} and you can contact us via ${contact_phone}.`);
+    else if (location)             footer.push(`We are located at ${location}.`);
+    else if (contact_phone)        footer.push(`You can contact us via ${contact_phone}.`);
+
+    let lines: string[];
 
     if (isPayment) {
-      // Payment receipt — sent after a credit customer makes a payment
-      const amountPaid  = Number(initial_payment ?? 0);
-      const totalPaid   = Number(paid_so_far   ?? amountPaid);
-      const balance     = Number(balance_due   ?? 0);
+      // ── Payment received on an existing credit balance ──
+      const totalPaid = Number(paid_so_far ?? paidNow);
       const methodLabel = payment_method === "mpesa"
         ? `M-Pesa${mpesa_ref ? ` (${mpesa_ref})` : ""}`
         : "Cash";
-      message = [
-        `[ PAYMENT RECEIVED ] - ${business_name}`,
-        "────────────",
+      lines = [
+        `PAYMENT RECEIVED - ${biz}`,
+        DIV,
         `Customer: ${customer_name}`,
-        `Paid Now: KSh ${amountPaid.toLocaleString()} (${methodLabel})`,
-        "────────────",
-        `Total Credit: KSh ${Number(total_amount).toLocaleString()}`,
-        `Total Paid: KSh ${totalPaid.toLocaleString()}`,
-        `Remaining: KSh ${balance.toLocaleString()}`,
-        "────────────",
+        `Paid now: ${money(paidNow)} (${methodLabel})`,
+        DIV,
+        `Total credit: ${money(total_amount)}`,
+        `Total paid: ${money(totalPaid)}`,
+        `Remaining: ${money(balance)}`,
+        DIV,
         ...(agent_name ? [`Collected by: ${agent_name}`] : []),
         `Date: ${dateStr}`,
-        balance <= 0 ? "Your balance is fully cleared. Thank you!" : `Please clear KSh ${balance.toLocaleString()} balance. Thank you!`,
-      ].join("\n");
-    } else if (isCredit) {
-      const paid    = Number(initial_payment ?? 0);
-      const balance = Number(balance_due ?? total_amount);
-      const label   = isStatement ? "[ CREDIT STATEMENT ]" : "[ CREDIT SALE ]";
-      const paidLabel  = isStatement ? "Paid So Far" : "Paid Now";
-
-      const lines = [
-        `Thank you for choosing ${business_name}!`,
-        label,
-        "────────────",
-        itemLines,
-        "────────────",
-        `Total: KSh ${Number(total_amount).toLocaleString()}`,
-        ...(paid > 0 ? [`${paidLabel}: KSh ${paid.toLocaleString()}`] : []),
-        `Amount to Pay: KSh ${balance.toLocaleString()}`,
+        balance <= 0
+          ? "Your balance is fully cleared. Thank you!"
+          : `Please clear the ${money(balance)} balance. Thank you!`,
+        ...footer,
       ];
-      if (!isStatement && agent_name) lines.push(`Agent: ${agent_name}`);
-      lines.push(`Date: ${dateStr}`);
-      lines.push("────────────");
-      lines.push(`Please pay KSh ${balance.toLocaleString()} to clear your balance. Thank you!`);
-      message = lines.join("\n");
+    } else if (isCredit) {
+      // ── Credit sale / statement ──
+      lines = [
+        `Thank you for choosing ${biz}!`,
+        isStatement ? "CREDIT STATEMENT" : `CREDIT SALE${receipt_ref ? ` ${receipt_ref}` : ""}`,
+        DIV,
+        itemLines,
+        DIV,
+        ...(Number(discount_total) > 0 ? [`You saved: ${money(discount_total)}`] : []),
+        `Total: ${money(total_amount)}`,
+        ...(paidNow > 0 ? [`${isStatement ? "Paid so far" : "Paid now"}: ${money(paidNow)}`] : []),
+        `Balance to pay: ${money(balance)}`,
+        ...(!isStatement && agent_name ? [`Served by: ${agent_name}`] : []),
+        `Date: ${dateStr}`,
+        DIV,
+        balance <= 0
+          ? "Your balance is fully cleared. Thank you!"
+          : `Please pay ${money(balance)} to clear your balance. Thank you!`,
+        ...footer,
+      ];
     } else {
+      // ── Regular sale ──
       const paymentLine =
         payment_method === "mpesa" ? `M-Pesa${mpesa_ref ? ` (${mpesa_ref})` : ""}` :
         payment_method === "split" ? `Cash + M-Pesa${mpesa_ref ? ` (${mpesa_ref})` : ""}` :
         "Cash";
-
-      message = [
-        `Thank you for choosing ${business_name}!`,
-        "────────────",
+      lines = [
+        `Thank you for choosing ${biz}!`,
+        ...(receipt_ref ? [`Receipt: ${receipt_ref}`] : []),
+        DIV,
         itemLines,
-        "────────────",
-        `Total: KSh ${Number(total_amount).toLocaleString()}`,
+        DIV,
+        ...(Number(discount_total) > 0 ? [`You saved: ${money(discount_total)}`] : []),
+        `Total: ${money(total_amount)}`,
         `Payment: ${paymentLine}`,
-        ...(agent_name ? [`Agent: ${agent_name}`] : []),
+        ...(agent_name ? [`Served by: ${agent_name}`] : []),
         `Date: ${dateStr}`,
-        "────────────",
-        "Thank you for your purchase!",
-      ].join("\n");
+        DIV,
+        ...(footer.length ? footer : ["Thank you for your purchase!"]),
+      ];
     }
+
+    const message = gsmSafe(lines.join("\n"));
 
     const AT_USERNAME  = Deno.env.get("AT_USERNAME")!;
     const AT_API_KEY   = Deno.env.get("AT_API_KEY")!;
     const AT_SENDER_ID = Deno.env.get("AT_SENDER_ID") ?? "";
 
-    const body = new URLSearchParams({
-      username: AT_USERNAME,
-      to:       normalized,
-      message,
-    });
-    if (AT_SENDER_ID) body.set("from", AT_SENDER_ID);
+    const form = new URLSearchParams({ username: AT_USERNAME, to: normalized, message });
+    if (AT_SENDER_ID) form.set("from", AT_SENDER_ID);
 
     const atRes = await fetch("https://api.africastalking.com/version1/messaging", {
-      method:  "POST",
+      method: "POST",
       headers: {
-        apiKey:         AT_API_KEY,
-        Accept:         "application/json",
+        apiKey: AT_API_KEY,
+        Accept: "application/json",
         "Content-Type": "application/x-www-form-urlencoded",
       },
-      body,
+      body: form,
     });
 
     const atData = await atRes.json();
     const recipients = atData?.SMSMessageData?.Recipients ?? [];
-    const success    = recipients.length > 0 && recipients[0]?.status === "Success";
+    const success = recipients.length > 0 && recipients[0]?.status === "Success";
 
     return new Response(
       JSON.stringify({ sent: success, recipients, raw: atData }),

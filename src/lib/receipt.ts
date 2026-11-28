@@ -1,7 +1,17 @@
+// src/lib/receipt.ts
+//
+// ONE receipt, every channel. The on-screen card, the PNG image, print, PDF
+// and the WhatsApp text all read from the same ReceiptData + ReceiptBiz and
+// follow the same order:
+//   header → meta → items → totals → credit box → payment details → footer
+//
 import type { CartItem } from "../types/pos";
 import { cartItemName } from "../types/pos";
 import type { BusinessInfo } from "./useBusinessInfo";
 
+// ─────────────────────────────────────────────────────────────────────
+// Types
+// ─────────────────────────────────────────────────────────────────────
 export interface ReceiptItem {
   name: string;
   qty: number;
@@ -31,6 +41,118 @@ export interface ReceiptData {
   shippingFee: number;
 }
 
+/** BusinessInfo plus the two fields the receipt footer needs. */
+export type ReceiptBiz = BusinessInfo & {
+  businessType?: string | null; // profiles.business_type
+  location?: string | null;     // where the shop is (from the shop record)
+};
+
+// ─────────────────────────────────────────────────────────────────────
+// Business-type copy
+// ─────────────────────────────────────────────────────────────────────
+export interface BusinessProfile {
+  key: string;
+  tagline: string; // "Dealers in …", shown under the shop name
+  thanks: string;  // "Thank you for ___ <shop name>"
+  note: string;    // full footer note (screen / PDF / WhatsApp)
+  smsNote: string; // short version for SMS (every extra segment costs money)
+}
+
+const PROFILES: Record<string, BusinessProfile> = {
+  electronics: {
+    key: "electronics",
+    tagline: "Dealers in phones, chargers, covers and accessories",
+    thanks: "Thank you for shopping at",
+    note: "Please test your item before leaving and keep this receipt as proof of purchase.",
+    smsNote: "Keep this receipt as proof of purchase.",
+  },
+  pharmacy: {
+    key: "pharmacy",
+    tagline: "Dealers in medicines and health products",
+    thanks: "Thank you for choosing",
+    note: "Please check your medicines before leaving and take them as directed. Keep out of reach of children. Get well soon!",
+    smsNote: "Take medicines as directed. Get well soon!",
+  },
+  apparel: {
+    key: "apparel",
+    tagline: "Dealers in shoes, apparel and accessories",
+    thanks: "Thank you for shopping at",
+    note: "Please check the size and fit before leaving and keep this receipt as proof of purchase.",
+    smsNote: "Keep this receipt as proof of purchase.",
+  },
+  supermarket: {
+    key: "supermarket",
+    tagline: "Dealers in groceries, household items and everyday essentials",
+    thanks: "Thank you for shopping at",
+    note: "Please check your items and expiry dates before leaving. Thank you for shopping with us!",
+    smsNote: "Thank you for shopping with us!",
+  },
+  bookshop: {
+    key: "bookshop",
+    tagline: "Dealers in books, stationery and school supplies",
+    thanks: "Thank you for shopping at",
+    note: "Thank you for supporting reading and learning. Keep this receipt as proof of purchase.",
+    smsNote: "Keep this receipt as proof of purchase.",
+  },
+  general: {
+    key: "general",
+    tagline: "",
+    thanks: "Thank you for shopping at",
+    note: "",
+    smsNote: "Thank you for your purchase!",
+  },
+};
+
+/**
+ * Maps whatever is stored in profiles.business_type to a copy profile.
+ * Matches on keywords, so "Pharmacy / Chemist", "pharmacy" and "chemist"
+ * all land on the same profile. Unknown values fall back to "general".
+ */
+export function getBusinessProfile(type?: string | null): BusinessProfile {
+  const t = (type ?? "").toLowerCase();
+  if (/pharm|chemist|drug|medic/.test(t)) return PROFILES.pharmacy;
+  if (/electr|phone|gadget/.test(t))      return PROFILES.electronics;
+  if (/shoe|apparel|cloth|fashion|boutique/.test(t)) return PROFILES.apparel;
+  if (/book|station/.test(t))             return PROFILES.bookshop;
+  if (/super|grocer|market/.test(t))      return PROFILES.supermarket;
+  return PROFILES.general;
+}
+
+/**
+ * Reads the shop's location off the shop record. Different projects name the
+ * column differently, so a few common names are checked in order.
+ * ➜ If yours is called something else, add it to this list.
+ */
+export function resolveShopLocation(shop: unknown): string | null {
+  if (!shop || typeof shop !== "object") return null;
+  const s = shop as Record<string, unknown>;
+  for (const key of ["location", "address", "town", "area", "city", "physical_address"]) {
+    const v = s[key];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return null;
+}
+
+/**
+ * "We are located at X and you can contact us via 07…"
+ * Falls back gracefully when only one of the two is known. `wrap` lets each
+ * channel style the values (bold in HTML, plain text elsewhere).
+ */
+export function contactSentence(
+  biz: { location?: string | null; phone?: string | null },
+  wrap: (s: string) => string = s => s
+): string {
+  const loc = biz.location?.trim();
+  const phone = biz.phone?.trim();
+  if (loc && phone) return `We are located at ${wrap(loc)} and you can contact us via ${wrap(phone)}.`;
+  if (loc)          return `We are located at ${wrap(loc)}.`;
+  if (phone)        return `You can contact us via ${wrap(phone)}.`;
+  return "";
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Builder
+// ─────────────────────────────────────────────────────────────────────
 export function buildReceiptData(input: {
   ref: string;
   timestamp: string;
@@ -53,16 +175,13 @@ export function buildReceiptData(input: {
   const paid = isCredit ? Math.min(Math.max(0, input.initialPayment), input.total) : 0;
 
   const payLabel =
-    input.payMethod === "cash"   ? "Cash"     :
-    input.payMethod === "mpesa"  ? "M-Pesa"   :
-    input.payMethod === "split"  ? "Split"    :
-    input.payMethod === "credit" ? "Pay Later": "—";
+    input.payMethod === "cash"   ? "Cash"      :
+    input.payMethod === "mpesa"  ? "M-Pesa"    :
+    input.payMethod === "split"  ? "Split"     :
+    input.payMethod === "credit" ? "Pay Later" : "—";
 
-   const preDiscountTotal  = input.preDiscountTotal  ?? input.total;
-  const lineDiscountTotal = input.lineDiscountTotal ?? 0;
-  const saleDiscount      = input.saleDiscount      ?? 0;
-
-    // 👇 Create the items array and push the shipping fee into it
+  // Shipping is NOT pushed into items any more: it is its own line in the
+  // totals so Subtotal − discounts + Shipping = Total always adds up.
   const items: ReceiptItem[] = input.cart.map(item => ({
     name: cartItemName(item),
     qty: item.quantity,
@@ -70,16 +189,6 @@ export function buildReceiptData(input: {
     total: item.sellPrice * item.quantity - (item.discount ?? 0),
     unlisted: item.kind === "unlisted",
   }));
-
-  if (input.shippingFee > 0) {
-    items.push({
-      name: "Shipping Fee",
-      qty: 1,
-      unitPrice: input.shippingFee,
-      total: input.shippingFee,
-      unlisted: false,
-    });
-  }
 
   return {
     ref: input.ref,
@@ -89,9 +198,9 @@ export function buildReceiptData(input: {
     customerPhone: input.customerPhone,
     items,
     total: input.total,
-    preDiscountTotal,
-    lineDiscountTotal,
-    saleDiscount,
+    preDiscountTotal: input.preDiscountTotal ?? input.total,
+    lineDiscountTotal: input.lineDiscountTotal ?? 0,
+    saleDiscount: input.saleDiscount ?? 0,
     paymentMethod: payLabel,
     mpesaRef: input.mpesaRef,
     isCredit,
@@ -103,6 +212,9 @@ export function buildReceiptData(input: {
   };
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// Shared helpers
+// ─────────────────────────────────────────────────────────────────────
 export function sanitizeFilename(s: string): string {
   return (s || "receipt")
     .trim()
@@ -120,233 +232,204 @@ export function receiptFilename(businessName: string, ref: string): string {
 
 const ksh = (n: number) => `KSh ${Math.round(n).toLocaleString("en-KE")}`;
 
-// ── Plain-text version (WhatsApp / clipboard) ─────────────────────────
-export function receiptToText(d: ReceiptData, biz: BusinessInfo): string {
-  const lines: string[] = [];
-  lines.push(`*${biz.businessName || "Receipt"}*`);
-  if (biz.phone) lines.push(biz.phone);
-  lines.push("");
-  lines.push(`Receipt: ${d.ref}`);
-  lines.push(d.timestamp);
-  lines.push(`Served by: ${d.sellerName}`);
-  lines.push("─────────────────────");
-    for (const it of d.items) {
-    lines.push(it.name === "Shipping Fee" ? it.name : `${it.qty}× ${it.name}`);
-    lines.push(`   ${ksh(it.total)}`);
-  }
-  lines.push("─────────────────────");
-  if (d.lineDiscountTotal > 0 || d.saleDiscount > 0) {
-    lines.push(`Subtotal: ${ksh(d.preDiscountTotal)}`);
-    if (d.lineDiscountTotal > 0) lines.push(`Item discounts: -${ksh(d.lineDiscountTotal)}`);
-    if (d.saleDiscount > 0)      lines.push(`Sale discount: -${ksh(d.saleDiscount)}`);
-  }
-  lines.push(`TOTAL: ${ksh(d.total)}`);
-  if (d.isCredit) {
-    lines.push(`Paid upfront: ${ksh(d.amountPaid)}`);
-    lines.push(`*Balance owed: ${ksh(d.balanceOwed)}*`);
-  }
-  lines.push("");
-  lines.push(`Payment: ${d.paymentMethod}${d.mpesaRef ? ` (${d.mpesaRef})` : ""}`);
-  if (d.customerPhone) lines.push(`Customer: ${d.customerPhone}`);
-  if (d.isQueued) lines.push("⏳ Will sync when online");
-  lines.push("");
-  lines.push(`Thank you for shopping at ${biz.businessName || "us"} 🙏`);
-  return lines.join("\n");
+const esc = (s: string) =>
+  String(s ?? "").replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+
+interface TotalRow { label: string; value: number; negative?: boolean }
+
+function totalsRows(d: ReceiptData): TotalRow[] {
+  const rows: TotalRow[] = [];
+  const hasDiscount = d.lineDiscountTotal > 0 || d.saleDiscount > 0;
+  if (hasDiscount || d.shippingFee > 0) rows.push({ label: "Subtotal", value: d.preDiscountTotal });
+  if (d.lineDiscountTotal > 0) rows.push({ label: "Item discounts", value: d.lineDiscountTotal, negative: true });
+  if (d.saleDiscount > 0)      rows.push({ label: "Sale discount",  value: d.saleDiscount,      negative: true });
+  if (d.shippingFee > 0)       rows.push({ label: "Shipping",       value: d.shippingFee });
+  return rows;
 }
 
-// ── Print HTML (Modern design for Screen/PNG/Print) ───────────────────
-export function receiptToPrintHtml(d: ReceiptData, biz: BusinessInfo, logoDataUrl: string | null): string {
-  const esc = (s: string) =>
-    s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+interface PayRow { label: string; value: string; warn?: boolean }
 
-  const rows = d.items.map(it => `
-    <div class="row">
-      <div class="name">${it.name === "Shipping Fee" ? esc(it.name) : `${it.qty}× ${esc(it.name)}`}</div>
-      <div class="amt">${ksh(it.total)}</div>
-    </div>`).join("");
+function payRows(d: ReceiptData): PayRow[] {
+  const rows: PayRow[] = [{ label: "Payment", value: d.paymentMethod }];
+  if (d.mpesaRef)       rows.push({ label: "M-Pesa ref", value: d.mpesaRef });
+  if (d.customerName)   rows.push({ label: "Customer",   value: d.customerName });
+  if (d.customerPhone)  rows.push({ label: "Phone",      value: d.customerPhone });
+  if (d.isQueued)       rows.push({ label: "Status",     value: "Pending sync", warn: true });
+  return rows;
+}
 
+// ─────────────────────────────────────────────────────────────────────
+// HTML (on-screen card, PNG image and print all use this)
+// ─────────────────────────────────────────────────────────────────────
+export const RECEIPT_CSS = `
+.rc, .rc * { box-sizing: border-box; }
+.rc {
+  width: 100%; max-width: 340px; margin: 0 auto;
+  background: #ffffff; color: #1e293b;
+  padding: 24px 22px 20px; border-radius: 16px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-size: 13px; line-height: 1.4;
+  -webkit-print-color-adjust: exact; print-color-adjust: exact;
+}
+.rc-head { text-align: center; }
+.rc-logo { display: block; margin: 0 auto 10px; max-height: 54px; max-width: 130px; object-fit: contain; border-radius: 8px; }
+.rc-biz { font-size: 19px; font-weight: 800; color: #0f172a; line-height: 1.2; word-break: break-word; }
+.rc-tag { margin-top: 4px; font-size: 12px; color: #64748b; }
+.rc-phone { margin-top: 6px; font-size: 13px; font-weight: 600; color: #475569; }
+.rc-div { border-top: 1.5px dashed #cbd5e1; margin: 14px 0; }
+.rc-row { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 5px; }
+.rc-k { color: #64748b; flex-shrink: 0; }
+.rc-v { font-weight: 600; color: #0f172a; text-align: right; word-break: break-word; }
+.rc-v.warn { color: #b45309; }
+.rc-th, .rc-item { display: grid; grid-template-columns: minmax(0, 1fr) 50px 98px; column-gap: 8px; align-items: baseline; }
+.rc-th { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid #e2e8f0; font-size: 11px; font-weight: 600; color: #64748b; }
+.rc-th span:nth-child(2), .rc-item .q { text-align: center; }
+.rc-th span:last-child, .rc-item .a { text-align: right; }
+.rc-item { margin-bottom: 8px; font-size: 14px; }
+.rc-item .n { min-width: 0; font-weight: 500; color: #334155; word-break: break-word; }
+.rc-item .q { color: #334155; font-variant-numeric: tabular-nums; }
+.rc-item .a { font-weight: 600; color: #0f172a; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.rc-sub { display: flex; justify-content: space-between; margin-bottom: 4px; color: #64748b; font-variant-numeric: tabular-nums; }
+.rc-sub.neg span:last-child { color: #dc2626; font-weight: 600; }
+.rc-total { display: flex; justify-content: space-between; align-items: baseline; margin-top: 12px; }
+.rc-total .l { font-size: 15px; font-weight: 800; color: #0f172a; }
+.rc-total .v { font-size: 26px; font-weight: 900; color: #ea580c; font-variant-numeric: tabular-nums; }
+.rc-credit { margin-top: 14px; padding: 10px 12px; border: 1.5px dashed #f87171; border-radius: 8px; background: #fef2f2; color: #b91c1c; }
+.rc-credit .t { margin-bottom: 6px; font-size: 12px; font-weight: 800; }
+.rc-credit .r { display: flex; justify-content: space-between; margin-bottom: 3px; font-variant-numeric: tabular-nums; }
+.rc-credit .r.bal { font-weight: 800; }
+.rc-foot { text-align: center; font-size: 12px; color: #64748b; line-height: 1.55; }
+.rc-foot strong { color: #0f172a; }
+.rc-note { margin-top: 8px; }
+.rc-loc { margin-top: 8px; color: #334155; }
+.rc-pw { margin-top: 12px; font-size: 10px; color: #94a3b8; }
+.rc-pw a { color: #94a3b8; text-decoration: underline; }
+`;
+
+export function receiptBodyHtml(d: ReceiptData, biz: ReceiptBiz, logoSrc: string | null): string {
+  const p = getBusinessProfile(biz.businessType);
+  const name = biz.businessName || "";
+  const contact = contactSentence(biz, v => `<strong>${esc(v)}</strong>`);
+
+  const metaRow = (k: string, v: string, cls = "") =>
+    `<div class="rc-row"><span class="rc-k">${esc(k)}</span><span class="rc-v ${cls}">${esc(v)}</span></div>`;
+
+  const items =
+    `<div class="rc-th"><span>Product</span><span>Quantity</span><span>Amount</span></div>` +
+    d.items.map(it =>
+      `<div class="rc-item"><div class="n">${esc(it.name)}</div><div class="q">${it.qty}</div><div class="a">${ksh(it.total)}</div></div>`
+    ).join("");
+
+  const totals = totalsRows(d).map(r =>
+    `<div class="rc-sub${r.negative ? " neg" : ""}"><span>${r.label}</span><span>${r.negative ? "-" : ""}${ksh(r.value)}</span></div>`
+  ).join("");
+
+  const credit = d.isCredit ? `
+    <div class="rc-credit">
+      <div class="t">Credit sale</div>
+      <div class="r"><span>Paid upfront</span><span>${ksh(d.amountPaid)}</span></div>
+      <div class="r bal"><span>Balance owed</span><span>${d.balanceOwed <= 0 ? "Paid ✓" : ksh(d.balanceOwed)}</span></div>
+    </div>` : "";
+
+  const pay = payRows(d).map(r => metaRow(r.label, r.value, r.warn ? "warn" : "")).join("");
+
+  return `
+<div class="rc">
+  <div class="rc-head">
+    ${logoSrc ? `<img class="rc-logo" src="${logoSrc}" alt="" />` : ""}
+    ${name ? `<div class="rc-biz">${esc(name)}</div>` : ""}
+    ${p.tagline ? `<div class="rc-tag">${esc(p.tagline)}</div>` : ""}
+    ${biz.phone ? `<div class="rc-phone">${esc(biz.phone)}</div>` : ""}
+  </div>
+
+  <div class="rc-div"></div>
+  ${metaRow("Receipt", d.ref)}
+  ${metaRow("Date", d.timestamp)}
+  ${metaRow("Served by", d.sellerName)}
+
+  <div class="rc-div"></div>
+  ${items}
+
+  <div class="rc-div"></div>
+  ${totals}
+  <div class="rc-total"><span class="l">Total</span><span class="v">${ksh(d.total)}</span></div>
+  ${credit}
+
+  <div class="rc-div"></div>
+  ${pay}
+
+  <div class="rc-div"></div>
+  <div class="rc-foot">
+    ${p.thanks}<br/><strong>${esc(name || "us")}</strong>
+    ${p.note ? `<div class="rc-note">${esc(p.note)}</div>` : ""}
+    ${contact ? `<div class="rc-loc">${contact}</div>` : ""}
+    <div class="rc-pw">Powered by <a href="https://qashup.co.ke">Qashup</a> · qashup.co.ke</div>
+  </div>
+</div>`;
+}
+
+/** Full document: used for the PNG capture iframe and for printing. */
+export function receiptToPrintHtml(d: ReceiptData, biz: ReceiptBiz, logoDataUrl: string | null): string {
   return `<!doctype html>
 <html><head><meta charset="utf-8"><title>${esc(d.ref)}</title>
 <style>
-  body {
-    margin: 0;
-    padding: 40px 20px; /* 👈 Fixes top margin */
-    background: #ffffff;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    display: flex;
-    justify-content: center; /* 👈 Perfectly centers the PNG */
-    color: #1e293b;
-    -webkit-print-color-adjust: exact;
-  }
-
-  .paper {
-    width: 100%;
-    max-width: 320px; /* Standard receipt width */
-  }
-
-  .center { text-align: center; }
-  
-  .logo { 
-    max-height: 54px; 
-    max-width: 120px; 
-    object-fit: contain; 
-    display: block; 
-    margin: 0 auto 12px; 
-    border-radius: 8px;
-  }
-  
-  .biz-name { 
-    font-size: 18px; 
-    font-weight: 800; 
-    color: #0f172a;
-    margin-bottom: 4px;
-  }
-  
-  .biz-phone { 
-    font-size: 13px; 
-    color: #64748b; 
-    font-weight: 500;
-  }
-
-  .divider { 
-    border-bottom: 1.5px dashed #cbd5e1; 
-    margin: 16px 0; 
-  }
-
-  .meta-row { 
-    display: flex; 
-    justify-content: space-between; 
-    margin-bottom: 6px; 
-    font-size: 13px;
-  }
-  
-  .meta-label { color: #64748b; }
-  .meta-value { font-weight: 600; color: #0f172a; }
-
-  .row { 
-    display: flex; 
-    justify-content: space-between; 
-    margin-bottom: 8px; 
-    font-size: 14px;
-  }
-  
-  .name { font-weight: 500; color: #334155; }
-  .amt { font-weight: 600; color: #0f172a; font-variant-numeric: tabular-nums; }
-
-  .total-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-top: 16px;
-  }
-
-  .total-label {
-    font-size: 15px;
-    font-weight: 800;
-    color: #0f172a;
-    text-transform: uppercase;
-  }
-
-    .total-val {
-    font-size: 24px;
-    font-weight: 900;
-    color: #ea580c; /* 👈 Bright Orange Accent */
-    font-variant-numeric: tabular-nums;
-  }
-
-  .discount-block {
-    margin: 10px 0 2px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .disc-row {
-    display: flex;
-    justify-content: space-between;
-    font-size: 13px;
-    color: #64748b;
-    font-variant-numeric: tabular-nums;
-  }
-  .disc-row.disc-neg span:last-child { color: #dc2626; font-weight: 600; }
-
-  .credit-box { 
-    border: 1.5px dashed #f87171; 
-    background: #fef2f2;
-    color: #b91c1c;
-    padding: 10px; 
-    border-radius: 8px;
-    margin: 16px 0; 
-    font-size: 13px;
-  }
-  .credit-box .row { margin-bottom: 4px; }
-
-  .thanks { 
-    margin-top: 24px; 
-    font-size: 13px; 
-    color: #64748b;
-    line-height: 1.5;
-  }
+  html, body { margin: 0; background: #ffffff; }
+  body { padding: 24px 16px; display: flex; justify-content: center; }
+  ${RECEIPT_CSS}
+  @media print { body { padding: 0; } .rc { border-radius: 0; max-width: 100%; } }
 </style></head>
-<body>
-  <div class="paper">
-    <div class="center">
-      ${logoDataUrl ? `<img class="logo" src="${logoDataUrl}" alt="" />` : ""}
-      <div class="biz-name">${esc(biz.businessName || "")}</div>
-      ${biz.phone ? `<div class="biz-phone">${esc(biz.phone)}</div>` : ""}
-    </div>
-
-    <div class="divider"></div>
-
-    <div class="meta-row"><span class="meta-label">Receipt</span><span class="meta-value">${esc(d.ref)}</span></div>
-    <div class="meta-row"><span class="meta-label">Date</span><span class="meta-value">${esc(d.timestamp)}</span></div>
-    <div class="meta-row"><span class="meta-label">Served by</span><span class="meta-value">${esc(d.sellerName)}</span></div>
-
-    <div class="divider"></div>
-
-    ${rows}
-
-    <div class="divider"></div>
-
-    ${(d.lineDiscountTotal > 0 || d.saleDiscount > 0) ? `
-      <div class="discount-block">
-        <div class="disc-row"><span>Subtotal</span><span>${ksh(d.preDiscountTotal)}</span></div>
-        ${d.lineDiscountTotal > 0 ? `<div class="disc-row disc-neg"><span>Item discounts</span><span>-${ksh(d.lineDiscountTotal)}</span></div>` : ""}
-        ${d.saleDiscount > 0      ? `<div class="disc-row disc-neg"><span>Sale discount</span><span>-${ksh(d.saleDiscount)}</span></div>` : ""}
-      </div>
-    ` : ""}
-
-    <div class="total-row">
-      <span class="total-label">Total</span>
-      <span class="total-val">${ksh(d.total)}</span>
-    </div>
-
-    ${d.isCredit ? `
-      <div class="credit-box">
-        <div style="font-weight:800; text-transform:uppercase; margin-bottom:6px; font-size:11px;">Credit Sale</div>
-        <div class="row"><span>Paid upfront</span><span>${ksh(d.amountPaid)}</span></div>
-        <div class="row"><span>Balance owed</span><span style="font-weight:800;">${ksh(d.balanceOwed)}</span></div>
-      </div>` : ""}
-    
-    <div class="meta-row" style="margin-top:16px;"><span class="meta-label">Payment</span><span class="meta-value">${esc(d.paymentMethod)}</span></div>
-    ${d.mpesaRef ? `<div class="meta-row"><span class="meta-label">M-Pesa Ref</span><span class="meta-value">${esc(d.mpesaRef)}</span></div>` : ""}
-    ${d.customerName ? `<div class="meta-row"><span class="meta-label">Customer</span><span class="meta-value">${esc(d.customerName)}</span></div>` : ""}
-    ${d.customerPhone ? `<div class="meta-row"><span class="meta-label">Phone</span><span class="meta-value">${esc(d.customerPhone)}</span></div>` : ""}
-    
-    <div class="center thanks" style="margin-top: 24px;">
-      Thank you for shopping at<br/>
-      <strong style="color:#0f172a;">${esc(biz.businessName || "")}</strong>
-      <div style="margin-top: 8px; font-size: 10px; color: #94a3b8;">
-        Powered by <a href="https://qashup.co.ke" style="color: #94a3b8; text-decoration: underline;">Qashup.co.ke</a>
-      </div>
-    </div>
-  </div>
-</body></html>`;
+<body>${receiptBodyHtml(d, biz, logoDataUrl)}</body></html>`;
 }
 
-// ── PDF via jspdf (lazy-loaded) ───────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────
+// Plain text (WhatsApp "send as text" / clipboard)
+// ─────────────────────────────────────────────────────────────────────
+export function receiptToText(d: ReceiptData, biz: ReceiptBiz): string {
+  const p = getBusinessProfile(biz.businessType);
+  const name = biz.businessName || "";
+  const line = "─────────────────────";
+  const out: string[] = [];
+
+  out.push(`*${name || "Receipt"}*`);
+  if (p.tagline) out.push(p.tagline);
+  if (biz.phone) out.push(biz.phone);
+  out.push("");
+  out.push(`Receipt: ${d.ref}`);
+  out.push(`Date: ${d.timestamp}`);
+  out.push(`Served by: ${d.sellerName}`);
+  out.push(line);
+
+  out.push("*Product | Quantity | Amount*");
+  for (const it of d.items) out.push(`${it.name} | ${it.qty} | ${ksh(it.total)}`);
+  out.push(line);
+
+  for (const r of totalsRows(d)) out.push(`${r.label}: ${r.negative ? "-" : ""}${ksh(r.value)}`);
+  out.push(`*Total: ${ksh(d.total)}*`);
+  if (d.isCredit) {
+    out.push(`Paid upfront: ${ksh(d.amountPaid)}`);
+    out.push(`*Balance owed: ${d.balanceOwed <= 0 ? "Paid ✓" : ksh(d.balanceOwed)}*`);
+  }
+  out.push(line);
+
+  for (const r of payRows(d)) out.push(`${r.label}: ${r.value}`);
+  out.push("");
+
+  out.push(`${p.thanks} ${name || "us"} 🙏`);
+  if (p.note) out.push(p.note);
+  const contact = contactSentence(biz);
+  if (contact) out.push(`📍 ${contact}`);
+  out.push("");
+  out.push("Powered by Qashup · qashup.co.ke");
+  return out.join("\n");
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// PDF (jsPDF, lazy-loaded). Same order and wording as the HTML version.
+// ─────────────────────────────────────────────────────────────────────
 export async function receiptToPdf(
   d: ReceiptData,
-  biz: BusinessInfo,
+  biz: ReceiptBiz,
   opts: { save?: boolean } = { save: true }
 ): Promise<void> {
   const { jsPDF } = await import("jspdf");
@@ -354,22 +437,62 @@ export async function receiptToPdf(
   const doc = new jsPDF({ unit: "mm", format: "a5", orientation: "portrait" });
   const PAGE_W = doc.internal.pageSize.getWidth();
   const PAGE_H = doc.internal.pageSize.getHeight();
-  
-  // 👈 Increased margin from 12 to 20 so it doesn't touch the top
-  const M = 20; 
+  const M = 18;
   const W = PAGE_W - M * 2;
+  const CX = PAGE_W / 2;
   let y = M;
 
-  // Color Palette
-    const darkSlate: [number, number, number] = [15, 23, 42];   // #0f172a
-  const mutedSlate: [number, number, number] = [100, 116, 139]; // #64748b
-  const accentOrange: [number, number, number] = [234, 88, 12]; // #ea580c
+  type RGB = [number, number, number];
+  const dark:   RGB = [15, 23, 42];
+  const muted:  RGB = [100, 116, 139];
+  const accent: RGB = [234, 88, 12];
+  const red:    RGB = [220, 38, 38];
+  const amber:  RGB = [180, 83, 9];
+
+  const p = getBusinessProfile(biz.businessType);
+
+  const ensure = (need: number) => {
+    if (y + need > PAGE_H - M) { doc.addPage(); y = M; }
+  };
+
+  const rule = () => {
+    ensure(10);
+    y += 2;
+    doc.setDrawColor(203, 213, 225);
+    doc.setLineDashPattern([1, 1], 0);
+    doc.line(M, y, PAGE_W - M, y);
+    doc.setLineDashPattern([], 0);
+    y += 7;
+  };
+
+  const centered = (text: string, size: number, style: "normal" | "bold" | "italic", color: RGB, lineH: number) => {
+    doc.setFont("helvetica", style);
+    doc.setFontSize(size);
+    doc.setTextColor(color[0], color[1], color[2]);
+    for (const l of doc.splitTextToSize(text, W) as string[]) {
+      ensure(lineH);
+      doc.text(l, CX, y, { align: "center" });
+      y += lineH;
+    }
+  };
+
+  const row = (label: string, value: string, color: RGB = dark, size = 10) => {
+    const lines = doc.splitTextToSize(value, W - 42) as string[];
+    ensure(5.5 * lines.length);
+    doc.setFontSize(size);
+    doc.setFont("helvetica", "normal");
+    doc.setTextColor(muted[0], muted[1], muted[2]);
+    doc.text(label, M, y);
+    doc.setFont("helvetica", "bold");
+    doc.setTextColor(color[0], color[1], color[2]);
+    doc.text(lines, PAGE_W - M, y, { align: "right" });
+    y += 5.5 * lines.length;
+  };
 
   // ── Logo ──
   let logoDataUrl: string | null = null;
   const logoUrl = biz.logoUrl;
-  const isSvg = logoUrl ? /\.svg(\?|$)/i.test(logoUrl) : false;
-  if (logoUrl && !isSvg) {
+  if (logoUrl && !/\.svg(\?|$)/i.test(logoUrl)) {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 3000);
@@ -386,207 +509,111 @@ export async function receiptToPdf(
       }
     } catch { logoDataUrl = null; }
   }
-
   if (logoDataUrl) {
     try {
+      const fmt = /image\/jpe?g/i.test(logoDataUrl) ? "JPEG" : /image\/webp/i.test(logoDataUrl) ? "WEBP" : "PNG";
       const img = (doc as any).getImageProperties(logoDataUrl);
-      const maxW = 60, maxH = 20;
-      const ratio = Math.min(maxW / img.width, maxH / img.height);
+      const ratio = Math.min(50 / img.width, 18 / img.height);
       const w = img.width * ratio, h = img.height * ratio;
-      doc.addImage(logoDataUrl, "PNG", (PAGE_W - w) / 2, y, w, h, undefined, "FAST");
+      doc.addImage(logoDataUrl, fmt, (PAGE_W - w) / 2, y, w, h, undefined, "FAST");
       y += h + 5;
-    } catch { /* bad image — skip */ }
+    } catch { /* bad image, skip */ }
   }
 
-  // ── Business Header ──
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(16);
-  doc.setTextColor(...darkSlate);
-  const bizName = biz.businessName || "";
-  const bizLines = doc.splitTextToSize(bizName, W) as string[];
-  for (const line of bizLines) {
-    doc.text(line, PAGE_W / 2, y, { align: "center" });
-    y += 6;
-  }
-
-  if (biz.phone) {
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(10);
-    doc.setTextColor(...mutedSlate);
-    doc.text(biz.phone, PAGE_W / 2, y, { align: "center" });
-    y += 6;
-  }
-
+  // ── Header ──
   y += 2;
-  doc.setDrawColor(203, 213, 225); // light slate line
-  doc.setLineDashPattern([1, 1], 0); // dashed line
+  if (biz.businessName) centered(biz.businessName, 16, "bold", dark, 6.5);
+  if (p.tagline)        centered(p.tagline, 9, "normal", muted, 4.5);
+  if (biz.phone)        { y += 1; centered(biz.phone, 10, "bold", muted, 5); }
+  rule();
+
+  // ── Meta ──
+  row("Receipt", d.ref);
+  row("Date", d.timestamp);
+  row("Served by", d.sellerName);
+  rule();
+
+  // ── Items: Product | Quantity | Amount ──
+  const qtyX = PAGE_W - M - 38;
+  ensure(16);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(9);
+  doc.setTextColor(muted[0], muted[1], muted[2]);
+  doc.text("Product", M, y);
+  doc.text("Quantity", qtyX, y, { align: "center" });
+  doc.text("Amount", PAGE_W - M, y, { align: "right" });
+  y += 2.5;
+  doc.setDrawColor(226, 232, 240);
   doc.line(M, y, PAGE_W - M, y);
-  doc.setLineDashPattern([], 0); // reset
-  y += 8;
-
-  // ── Meta rows ──
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(10);
-  const metaRow = (label: string, value: string) => {
-    doc.setTextColor(...mutedSlate);
-    doc.text(label, M, y);
-    doc.setTextColor(...darkSlate);
-    doc.setFont("helvetica", "bold");
-    const v = doc.splitTextToSize(value, W - 40) as string[];
-    doc.text(v, PAGE_W - M, y, { align: "right" });
-    doc.setFont("helvetica", "normal");
-    y += 6 * v.length;
-  };
-  metaRow("Receipt", d.ref);
-  metaRow("Date", d.timestamp);
-  metaRow("Served by", d.sellerName);
-
-  y += 4;
-  doc.setDrawColor(203, 213, 225);
-  doc.setLineDashPattern([1, 1], 0);
-  doc.line(M, y, PAGE_W - M, y);
-  doc.setLineDashPattern([], 0);
-  y += 8;
-
-  // ── Items ──
-  const colName = M;
-  const colAmt  = PAGE_W - M;
-
-  const ensureSpace = (need: number) => {
-    if (y + need > PAGE_H - M) {
-      doc.addPage();
-      y = M;
-    }
-  };
+  y += 6;
 
   for (const it of d.items) {
-    const displayName = it.name === "Shipping Fee" ? it.name : `${it.qty}× ${it.name}`;
-    
-    const nameLines = doc.splitTextToSize(displayName, W * 0.7) as string[];
+    const nameLines = doc.splitTextToSize(it.name, W - 52) as string[];
     const rowH = Math.max(6, nameLines.length * 5);
-    ensureSpace(rowH + 2);
-
-    doc.setTextColor(...darkSlate);
+    ensure(rowH + 2);
     doc.setFont("helvetica", "normal");
     doc.setFontSize(11);
-    doc.text(nameLines, colName, y);
-    
+    doc.setTextColor(dark[0], dark[1], dark[2]);
+    doc.text(nameLines, M, y);
+    doc.text(String(it.qty), qtyX, y, { align: "center" });
     doc.setFont("helvetica", "bold");
-    doc.text(ksh(it.total), colAmt, y, { align: "right" });
+    doc.text(ksh(it.total), PAGE_W - M, y, { align: "right" });
     y += rowH;
   }
+  rule();
 
-  y += 2;
-  doc.setDrawColor(203, 213, 225);
-  doc.setLineDashPattern([1, 1], 0);
-  doc.line(M, y, PAGE_W - M, y);
-  doc.setLineDashPattern([], 0);
-  y += 8;
-
-   // ── Discount breakdown (only when present) ──
-  if (d.lineDiscountTotal > 0 || d.saleDiscount > 0) {
-    ensureSpace(24);
-    const discRow = (label: string, value: string, negative = false) => {
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(10);
-      doc.setTextColor(...mutedSlate);
-      doc.text(label, M, y);
-      if (negative) doc.setTextColor(220, 38, 38);
-      else          doc.setTextColor(...darkSlate);
-      doc.setFont("helvetica", "bold");
-      doc.text(value, PAGE_W - M, y, { align: "right" });
-      y += 5;
-    };
-    discRow("Subtotal", ksh(d.preDiscountTotal));
-    if (d.lineDiscountTotal > 0) discRow("Item discounts", `-${ksh(d.lineDiscountTotal)}`, true);
-    if (d.saleDiscount > 0)      discRow("Sale discount", `-${ksh(d.saleDiscount)}`, true);
-    y += 3;
+  // ── Totals ──
+  for (const r of totalsRows(d)) {
+    row(r.label, `${r.negative ? "-" : ""}${ksh(r.value)}`, r.negative ? red : dark);
   }
-
-  // ── Total ──
-  ensureSpace(15);
+  ensure(14);
+  y += 2;
   doc.setFont("helvetica", "bold");
   doc.setFontSize(13);
-  doc.setTextColor(...darkSlate);
-  doc.text("TOTAL", M, y);
-  
+  doc.setTextColor(dark[0], dark[1], dark[2]);
+  doc.text("Total", M, y);
   doc.setFontSize(18);
-  doc.setTextColor(...accentOrange); 
+  doc.setTextColor(accent[0], accent[1], accent[2]);
   doc.text(ksh(d.total), PAGE_W - M, y, { align: "right" });
   y += 10;
 
-  // ── Credit block ──
+  // ── Credit box ──
   if (d.isCredit) {
-    ensureSpace(25);
-    doc.setDrawColor(248, 113, 113); // red border
-    doc.setFillColor(254, 242, 242); // light red bg
-    doc.roundedRect(M, y, W, 18, 2, 2, "FD");
-    
-    doc.setTextColor(185, 28, 28); // red text
+    ensure(26);
+    doc.setDrawColor(248, 113, 113);
+    doc.setFillColor(254, 242, 242);
+    doc.roundedRect(M, y, W, 19, 2, 2, "FD");
+    doc.setFont("helvetica", "bold");
     doc.setFontSize(9);
-    doc.text("CREDIT SALE", M + 4, y + 5);
-    
+    doc.setTextColor(185, 28, 28);
+    doc.text("Credit sale", M + 4, y + 5);
     doc.setFont("helvetica", "normal");
     doc.setFontSize(10);
-    doc.setTextColor(...darkSlate);
     doc.text("Paid upfront", M + 4, y + 11);
     doc.text(ksh(d.amountPaid), PAGE_W - M - 4, y + 11, { align: "right" });
-    
     doc.setFont("helvetica", "bold");
     doc.text("Balance owed", M + 4, y + 16);
-    doc.text(ksh(d.balanceOwed), PAGE_W - M - 4, y + 16, { align: "right" });
-    y += 22;
+    doc.text(d.balanceOwed <= 0 ? "Paid" : ksh(d.balanceOwed), PAGE_W - M - 4, y + 16, { align: "right" });
+    y += 24;
   }
+  rule();
 
-  // ── Payment Meta ──
-  ensureSpace(30);
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(10);
-  
-  const payRow = (label: string, value: string) => {
-    doc.setTextColor(...mutedSlate);
-    doc.text(label, M, y);
-    doc.setTextColor(...darkSlate);
-    doc.setFont("helvetica", "bold");
-    doc.text(value, PAGE_W - M, y, { align: "right" });
-    doc.setFont("helvetica", "normal");
-    y += 6;
-  };
-
-  payRow("Payment", d.paymentMethod);
-  if (d.mpesaRef) payRow("M-Pesa Ref", d.mpesaRef);
-  if (d.customerName) payRow("Customer", d.customerName);
-  if (d.customerPhone) payRow("Phone", d.customerPhone);
-  if (d.isQueued) {
-    doc.setTextColor(180, 120, 0);
-    doc.text("Status", M, y);
-    doc.text("Pending sync", PAGE_W - M, y, { align: "right" });
-    y += 6;
-  }
+  // ── Payment details ──
+  for (const r of payRows(d)) row(r.label, r.value, r.warn ? amber : dark);
+  rule();
 
   // ── Footer ──
-  y += 4;
-  doc.setDrawColor(203, 213, 225);
-  doc.setLineDashPattern([1, 1], 0);
-  doc.line(M, y, PAGE_W - M, y);
-  y += 8;
-  
-  doc.setFont("helvetica", "italic");
-  doc.setFontSize(10);
-  doc.setTextColor(...mutedSlate);
-  const thanks = `Thank you for shopping at ${biz.businessName || "us"}!`;
-  const thanksLines = doc.splitTextToSize(thanks, W) as string[];
-  for (const line of thanksLines) {
-    doc.text(line, PAGE_W / 2, y, { align: "center" });
-    y += 5;
-  }
-
-  y += 2;
+  centered(`${p.thanks} ${biz.businessName || "us"}`, 10, "italic", muted, 5);
+  if (p.note) { y += 1; centered(p.note, 9, "normal", muted, 4.5); }
+  const contact = contactSentence(biz);
+  if (contact) { y += 2; centered(contact, 9.5, "bold", dark, 5); }
+  y += 3;
+  ensure(12);
+  centered("Powered by Qashup", 8, "normal", [148, 163, 184], 4);
+  doc.setFont("helvetica", "normal");
   doc.setFontSize(8);
-  doc.setTextColor(148, 163, 184); // Slate-400
-  doc.text("Powered by Qashup", PAGE_W / 2, y, { align: "center" });
-  y += 4;
-  doc.textWithLink("qashup.co.ke", PAGE_W / 2, y, { align: "center", url: "https://qashup.co.ke" });
+  doc.setTextColor(148, 163, 184);
+  doc.textWithLink("qashup.co.ke", CX, y, { align: "center", url: "https://qashup.co.ke" });
 
   if (opts.save !== false) {
     doc.save(receiptFilename(biz.businessName, d.ref));

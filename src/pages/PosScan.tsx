@@ -22,6 +22,7 @@ import ReceiptSuccessScreen from "../components/ReceiptSuccessScreen";
 import { useBusinessInfo } from "../lib/useBusinessInfo"
 import { usePinnedProducts } from "../lib/usePinnedProducts";
 import { PinContextMenu } from "../components/PinContextMenu";
+import { getBusinessProfile, resolveShopLocation, type ReceiptBiz } from "../lib/receipt"
 
 type Step         = "scan" | "verify" | "success";
 type PayMethod    = "cash" | "mpesa" | "split" | "credit";
@@ -2034,6 +2035,12 @@ const formatBackdate = (iso: string) => {
 
   // Business info (name, phone, logo) for the receipt header — cache-first
   const businessInfo = useBusinessInfo(shop);
+  const [businessType, setBusinessType] = useState<string | null>(null);
+  const receiptBiz: ReceiptBiz = useMemo(
+    () => ({ ...businessInfo, businessType, location: resolveShopLocation(shop) }),
+    [businessInfo, businessType, shop]
+  );
+
 
   // ── flow state ────────────────────────────────────────────────────────
   const [step,         setStep]         = useState<Step>("scan");
@@ -2069,8 +2076,6 @@ const editUnlistedItem = (key: string) => {
   setPayOpen(false);
   setReopenPayAfterEdit(true);
 };
-
-
 
   // cart
   const [cart,           setCart]           = useState<CartItem[]>([]);
@@ -2318,7 +2323,7 @@ useEffect(() => {
     try {
       const raw = localStorage.getItem(cacheKey);
       if (!raw) return; // no cache → keep skeleton, network fetch will resolve it
-      const { agents, products, commission, bizName, customItems: cachedCustom } = JSON.parse(raw);
+      const { agents, products, commission, bizName, customItems: cachedCustom, businessType: cachedType } = JSON.parse(raw);
       if (agents)        setShopAgents(agents);
       if (products) {
         setMyProducts(products);
@@ -2331,6 +2336,7 @@ useEffect(() => {
       if (commission)    setCommissionConfig(commission);
       if (bizName)       setBusinessName(bizName);
       if (cachedCustom)  setCustomItems(cachedCustom);
+      if (cachedType)    setBusinessType(cachedType);
     } catch {
       // Corrupted cache — network fetch will overwrite it.
     }
@@ -2354,7 +2360,7 @@ useEffect(() => {
           .select("id, allocated, remaining, product_id, product_name, product_sku, product_price, product_unit, pin_rank")
           .eq("shop_id", shop.id),
         supabase.rpc("get_shop_commission", { p_owner_id: shop.owner_id }),
-        supabase.from("profiles").select("business_name, enable_expiry_tracking").eq("id", shop.owner_id).single(), 
+        supabase.from("profiles").select("business_name, enable_expiry_tracking, business_type").eq("id", shop.owner_id).single(), 
         supabase.from("shop_custom_items")
         .select("id, shop_id, name, unit, default_price, category, active")
         .eq("shop_id", shop.id).eq("active", true)
@@ -2367,6 +2373,8 @@ useEffect(() => {
       const commission = (commRes.data as any)?.[0] ?? { enabled: false, rate: 0 };
       const bizName    = (profileRes.data as any)?.business_name ?? shop.name;
       setExpiryTracking(!!(profileRes.data as any)?.enable_expiry_tracking);
+      const bizType = (profileRes.data as any)?.business_type ?? null;
+      setBusinessType(bizType);
 
       const agents = (agentsRes.data || []).map((r: any) => ({
         id: r.id, pin: r.pin, active: r.active, agent_id: r.agent_id,
@@ -2419,7 +2427,7 @@ useEffect(() => {
       if (cacheKey) {
         try {
           localStorage.setItem(cacheKey, JSON.stringify({
-            agents, products, commission, bizName, customItems: cItems,
+            agents, products, commission, bizName, customItems: cItems, businessType: bizType,
           }));
         } catch {}
       }
@@ -3214,6 +3222,7 @@ const handleTileClick = (alloc: LocalAlloc) => {
       }
 
       const creditData = fnData.data;
+      const creditRef = `CR-${(creditData?.id ?? "").slice(0, 8).toUpperCase()}`;
 
       setSavedBatchRef((creditData?.id ?? "").slice(0, 8).toUpperCase());
       setSelectedAgent(verifiedAgent);
@@ -3263,6 +3272,11 @@ const handleTileClick = (alloc: LocalAlloc) => {
             payment_method: "credit",
             amount_paid:    paid,
             balance_owed:   balance,
+            receipt_ref:    creditRef,
+            location:       receiptBiz.location ?? null,
+            contact_phone:  receiptBiz.phone ?? null,
+            footer_note:    getBusinessProfile(businessType).smsNote,
+            discount_total: saleDiscount,
           },
         }).then(({ data: rd, error: re }) => {
           setReceiptStatus((re || !(rd as any)?.sent) ? "failed" : "sent");
@@ -3443,6 +3457,10 @@ const handleTileClick = (alloc: LocalAlloc) => {
           discount_total: saleDiscount,
           payment_method: payMethod,
           mpesa_ref:      mpesaRef.trim() || null,
+          receipt_ref:    `TXN-${firstId}`,
+          location:       receiptBiz.location ?? null,
+                      contact_phone:  receiptBiz.phone ?? null,
+          footer_note:    getBusinessProfile(businessType).smsNote,
         },
       }).then(({ data: rd, error: re }) => {
         setReceiptStatus((re || !(rd as any)?.sent) ? "failed" : "sent");
@@ -4682,7 +4700,7 @@ const renderVerifyStep = () => (
             isBackdated={backdate}
             backdatedISO={backdate ? backdateISO : null}
             receiptStatus={receiptStatus}
-            biz={businessInfo}
+            biz={receiptBiz}
             theme={theme}
             isMobile={isMobile}
             onReset={handleReset}
