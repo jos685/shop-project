@@ -54,6 +54,7 @@ export interface UnlistedCartItem {
   sellPrice: number;
   buyingPrice?: number | null;
   discount: number;
+  sourceShop?: string;
 }
 
 export type CartItem = ListedCartItem | UnlistedCartItem;

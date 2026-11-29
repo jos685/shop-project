@@ -5,6 +5,7 @@ interface Props {
   open: boolean;
   onClose: () => void;
   customItems: CustomItem[];
+  sourceShops?: string[];
   theme: any;
   isMobile: boolean;
   onSaveCustomItem: (name: string, unit: string, price: number) => Promise<CustomItem | null>;
@@ -15,6 +16,7 @@ interface Props {
     quantity: number;
     sellPrice: number;
     buyingPrice?: number | null;
+    sourceShop: string;
   }) => void;
   initialItem?: {
     customItemId: string | null;
@@ -23,6 +25,7 @@ interface Props {
     quantity: number;
     sellPrice: number;
     buyingPrice?: number | null;
+    sourceShop?: string;
   } | null;
 }
 
@@ -34,7 +37,7 @@ const SUGGESTIONS_PER_PAGE = 5;
 
 export default function UnlistedItemModal({
   open, onClose, customItems, theme, isMobile, onSaveCustomItem, onAdd,
-  initialItem = null,
+  initialItem = null, sourceShops = [],
 }: Props) {
   const [name, setName]           = useState("");
   const [unit, setUnit]           = useState("pc");
@@ -46,27 +49,13 @@ export default function UnlistedItemModal({
   const [saving, setSaving]       = useState(false);
   const nameRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    if (!open) return;
-
-    if (initialItem) {
-      setName(initialItem.name);
-      setUnit(initialItem.unit || "pc");
-      setQty(String(initialItem.quantity));
-      setPrice(String(initialItem.sellPrice));
-    } else {
-      setName(""); setUnit("pc"); setQty(""); setPrice("");
-    }
-
-    setShowSug(false); setError(""); setSaving(false); setSugPage(1);
-    setTimeout(() => nameRef.current?.focus(), 100);
-  }, [open, initialItem]);
 
   // Reset pagination whenever the search term changes so we never land
   // on an out-of-range page after a filter narrows the list.
   useEffect(() => { setSugPage(1); }, [name]);
 
   const [buyPrice, setBuyPrice] = useState("");
+  const [sourceShop, setSourceShop] = useState("");
 
 useEffect(() => {
   if (!open) return;
@@ -77,8 +66,9 @@ useEffect(() => {
     setQty(String(initialItem.quantity));
     setPrice(String(initialItem.sellPrice));
     setBuyPrice(initialItem.buyingPrice != null ? String(initialItem.buyingPrice) : "");
+    setSourceShop(initialItem.sourceShop ?? "");
   } else {
-    setName(""); setUnit("pc"); setQty(""); setPrice(""); setBuyPrice("");
+    setName(""); setUnit("pc"); setQty(""); setPrice(""); setBuyPrice(""); setSourceShop("");
   }
 
   setShowSug(false); setError(""); setSaving(false); setSugPage(1);
@@ -122,16 +112,17 @@ useEffect(() => {
   const trimmed = name.trim();
   if (trimmed.length < 2) return setError("Enter a product name (at least 2 characters).");
 
+  const shopTrim = sourceShop.trim();
+  if (shopTrim.length < 2) return setError("Enter the shop you took this item from.");
+
   const quantity = parseInt(qty, 10) || 0;
   if (quantity < 1) return setError("Enter a quantity of at least 1.");
 
   const sellPrice = Number(price) || 0;
 
-  // Parse optional buy price — empty string means "not provided"
-  const buyPriceNum =
-    buyPrice.trim() === "" ? null : Number(buyPrice);
-  if (buyPriceNum !== null && (isNaN(buyPriceNum) || buyPriceNum < 0)) {
-    return setError("Enter a valid buying price, or leave it empty.");
+  const buyPriceNum = Number(buyPrice);
+  if (!buyPrice.trim() || isNaN(buyPriceNum) || buyPriceNum <= 0) {
+    return setError("Enter the buying price (what you pay the shop per unit).");
   }
 
   // ── THE GUARD ──────────────────────────────────────────────────
@@ -157,7 +148,8 @@ useEffect(() => {
         unit,
         quantity,
         sellPrice,
-        buyingPrice: buyPriceNum && buyPriceNum > 0 ? buyPriceNum : null,
+        buyingPrice: buyPriceNum,
+        sourceShop: shopTrim,
       });
       return;
     }
@@ -171,7 +163,7 @@ useEffect(() => {
       customItemId = created?.id ?? null;
     }
 
-    onAdd({ customItemId, name: trimmed, unit, quantity, sellPrice,  buyingPrice: buyPriceNum && buyPriceNum > 0 ? buyPriceNum : null, });
+    onAdd({ customItemId, name: trimmed, unit, quantity, sellPrice, buyingPrice: buyPriceNum, sourceShop: shopTrim });
   };
 
   if (!open) return null;
@@ -430,6 +422,21 @@ useEffect(() => {
           </div>
         </div>
 
+        <div>
+  <label style={{ color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono, textTransform: "uppercase", letterSpacing: "0.07em", display: "block", marginBottom: 6 }}>
+    Shop you took it from <span style={{ color: theme.accent.red }}>*</span>
+  </label>
+  <input className="ki" list="unlisted-source-shops" value={sourceShop}
+    onChange={e => { setSourceShop(e.target.value.slice(0, 80)); setError(""); }}
+    placeholder="e.g. Daman" maxLength={80} autoComplete="off" />
+  <datalist id="unlisted-source-shops">
+    {sourceShops.map(s => <option key={s} value={s} />)}
+  </datalist>
+  <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 4 }}>
+    This item will be tracked under Outsourced so you can pay this shop.
+  </div>
+</div>
+
         {/* Buying + Selling price */}
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
           <div>
@@ -438,10 +445,7 @@ useEffect(() => {
               textTransform: "uppercase", letterSpacing: "0.07em",
               display: "block", marginBottom: 6,
             }}>
-              Buying Price (KSh)
-              <span style={{ color: theme.text.muted, textTransform: "none", marginLeft: 4, fontWeight: 400 }}>
-                — optional
-              </span>
+              Buying Price (KSh) <span style={{ color: theme.accent.red }}>*</span>
             </label>
             <input
               className="ki"
@@ -562,7 +566,7 @@ useEffect(() => {
           </button>
           {(() => {
             const qtyNum = parseInt(qty, 10) || 0;
-            const canSubmit = name.trim().length >= 2 && qtyNum > 0 && Number(price) > 0;
+            const canSubmit = name.trim().length >= 2 && sourceShop.trim().length >= 2 && qtyNum > 0 && Number(price) > 0 && Number(buyPrice) > 0;
             return (
               <button className="abtn" onClick={submit} disabled={saving || !canSubmit}
                 style={{

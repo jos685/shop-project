@@ -2030,6 +2030,14 @@ const formatBackdate = (iso: string) => {
     toastTimer.current = setTimeout(() => setToast(null), 3000);
   };
 
+  const [sourceShops, setSourceShops] = useState<string[]>([]);
+  useEffect(() => {
+    if (!shop || !isOnline) return;
+    supabase.rpc("get_shop_outsourced", { p_shop_id: shop.id }).then(({ data }) => {
+      setSourceShops([...new Set(((data || []) as any[]).map(r => String(r.source_shop_name).trim()))].sort());
+    });
+  }, [shop, isOnline]);
+
   const { features } = useOwnerFeatures(shop?.owner_id);
   const canScan = features.scan_to_sell;
 
@@ -2858,6 +2866,7 @@ const handleTileClick = (alloc: LocalAlloc) => {
     quantity: number;
     sellPrice: number;
     buyingPrice?: number | null;
+    sourceShop: string;
   }) => {
     
     setChargeError("");
@@ -2873,6 +2882,7 @@ const handleTileClick = (alloc: LocalAlloc) => {
               quantity: Math.max(1, input.quantity),
               sellPrice: Math.max(0, input.sellPrice),
               buyingPrice: input.buyingPrice ?? null,
+              sourceShop: input.sourceShop.trim(),
               discount: Math.min(
                 i.discount ?? 0,
                 Math.max(1, input.quantity) * Math.max(0, input.sellPrice)
@@ -2894,6 +2904,7 @@ const handleTileClick = (alloc: LocalAlloc) => {
           quantity: Math.max(1, input.quantity),
           sellPrice: Math.max(0, input.sellPrice),
           buyingPrice: input.buyingPrice ?? null,
+          sourceShop: input.sourceShop.trim(),
           discount: 0,
         },
       ]);
@@ -2942,6 +2953,57 @@ const handleTileClick = (alloc: LocalAlloc) => {
 
   const shippingFeeNum = Math.max(0, Number(shippingFee) || 0);
   const netTotal     = amountReceivedNum + shippingFeeNum;
+  const outsourcedKey = shop ? `pos_outsourced_pending_${shop.id}` : null;
+
+const sendOutsourced = async (p: any): Promise<boolean> => {
+  const { error } = await supabase.rpc("insert_outsourced_from_sale", p);
+  if (error) { console.error("insert_outsourced_from_sale:", error.message); return false; }
+  return true;
+};
+
+const recordOutsourced = async (agent: LocalAgent, saleRef: string) => {
+  if (!shop) return;
+  const items = cart
+    .filter(i => i.kind === "unlisted" && i.sourceShop?.trim())
+    .map((i: any) => ({
+      source_shop:  i.sourceShop.trim(),
+      product_name: i.name,
+      quantity:     i.quantity,
+      unit_cost:    i.buyingPrice && i.buyingPrice > 0 ? i.buyingPrice : 0,
+      unit_price:   i.sellPrice,
+    }));
+  if (items.length === 0) return;
+
+  const payload = {
+    p_shop_id: shop.id, p_owner_id: shop.owner_id,
+    p_logged_by: agent.agent_id, p_logged_by_name: agent.name,
+    p_taken_date: (backdateISO ?? new Date().toISOString()).slice(0, 10),
+    p_sale_ref: saleRef, p_items: items,
+  };
+
+  if (isOnline && await sendOutsourced(payload)) return;
+
+  // offline or failed → keep and retry later
+  try {
+    const q = JSON.parse(localStorage.getItem(outsourcedKey!) || "[]");
+    q.push(payload);
+    localStorage.setItem(outsourcedKey!, JSON.stringify(q));
+  } catch {}
+};
+
+// retry queued entries whenever we're online
+useEffect(() => {
+  if (!shop || !isOnline || !outsourcedKey) return;
+  (async () => {
+    let q: any[] = [];
+    try { q = JSON.parse(localStorage.getItem(outsourcedKey) || "[]"); } catch {}
+    if (q.length === 0) return;
+    const left: any[] = [];
+    for (const p of q) { if (!(await sendOutsourced(p))) left.push(p); }
+    try { localStorage.setItem(outsourcedKey, JSON.stringify(left)); } catch {}
+  })();
+}, [shop, isOnline, outsourcedKey]);
+
 
   // ── submit sale ───────────────────────────────────────────────────────
   const handleSubmitSale = async (verifiedAgent: LocalAgent) => {
@@ -2950,8 +3012,14 @@ const handleTileClick = (alloc: LocalAlloc) => {
       setError("Choose a payment method before completing the sale.");
       return;
     }
+    const noShop = cart.find(i => i.kind === "unlisted" && !i.sourceShop?.trim());
+    if (noShop) {
+      setError(`"${cartItemName(noShop)}" has no source shop. Remove it with ✕ and add it again.`);
+      return;
+    }
     if (submittingRef.current) return;
     submittingRef.current = true;
+    const outsourcedRef = crypto.randomUUID();
         // Bill-level concession, computed once. `grandTotal` is already post-line-discount.
     const amountReceivedNum = amountReceived.trim() === ""
       ? grandTotal
@@ -3066,6 +3134,7 @@ const handleTileClick = (alloc: LocalAlloc) => {
       setSaleTimestamp(new Date().toLocaleString("en-KE", { dateStyle: "medium", timeStyle: "short" }));
       setPayOpen(false);
       setAuthOpen(false);
+      recordOutsourced(verifiedAgent, outsourcedRef);
       setStep("success");
       submittingRef.current = false;
       return;
@@ -3230,6 +3299,8 @@ const handleTileClick = (alloc: LocalAlloc) => {
       setSaleTimestamp(new Date().toLocaleString("en-KE", { dateStyle: "medium", timeStyle: "short" }));
       setAuthOpen(false);
       setStep("success");
+      recordOutsourced(verifiedAgent, outsourcedRef);
+      
 
       // Save customer contact for future lookups (credit sales always have name + phone)
       if (customerName.trim() && customerPhone.trim()) {
@@ -3418,6 +3489,7 @@ const handleTileClick = (alloc: LocalAlloc) => {
     setSaleTimestamp(new Date().toLocaleString("en-KE", { dateStyle: "medium", timeStyle: "short" }));
     setAuthOpen(false);
     setStep("success");
+    recordOutsourced(verifiedAgent, outsourcedRef);
 
     // Auto-save customer contact if name + phone were provided
     if (customerName.trim() && customerPhone.trim()) {
@@ -4919,6 +4991,7 @@ const renderVerifyStep = () => (
       
 <UnlistedItemModal
   open={unlistedOpen}
+  sourceShops={sourceShops}
   onClose={() => {
     setUnlistedOpen(false);
     setEditingUnlistedKey(null);
@@ -4944,6 +5017,7 @@ const renderVerifyStep = () => (
             quantity: item.quantity,
             sellPrice: item.sellPrice,
             buyingPrice: item.buyingPrice ?? null,
+            sourceShop: item.sourceShop ?? "",
           };
         })()
       : null

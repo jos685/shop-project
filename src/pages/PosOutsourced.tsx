@@ -7,7 +7,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { useTheme } from "../context/ThemeContext";
 import { supabase } from "../lib/supabase";
-import { sanitizeInteger, sanitizeText, sanitizeAmount, sanitizeCode } from "../lib/sanitize";
+import { sanitizeText, sanitizeAmount, sanitizeCode } from "../lib/sanitize";
 
 interface OutsourcedItem {
   id: string;
@@ -48,13 +48,11 @@ interface OutsourcedPayment {
 
 type PayStatus = "pending" | "partial" | "paid";
 type Funding = "shop" | "outside";
-interface DraftRow { key: number; product: string; qty: string; cost: string; price: string }
+
 type PayTarget = { kind: "item"; item: OutsourcedItem } | { kind: "supplier"; name: string };
 
 const fmt = (n: number) => `KSh ${Math.round(n).toLocaleString()}`;
-const todayIso = () => new Date().toISOString().split("T")[0];
-let rowSeq = 0;
-const newRow = (): DraftRow => ({ key: ++rowSeq, product: "", qty: "", cost: "", price: "" });
+
 
 function calc(i: OutsourcedItem) {
   const net        = i.quantity - i.quantity_returned;
@@ -108,10 +106,11 @@ export default function PosOutsourced({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [payments, setPayments]     = useState<Record<string, OutsourcedPayment[]>>({});
 
-  const [modal, setModal]       = useState<null | "log" | "sale" | "pay">(null);
-  const [target, setTarget]     = useState<OutsourcedItem | null>(null);   // sale modal
+  const [modal, setModal]       = useState<null | "pay" | "cost">(null);
   const [payTarget, setPayTarget] = useState<PayTarget | null>(null);      // pay modal
 
+  const [costTarget, setCostTarget] = useState<OutsourcedItem | null>(null);
+  const [cCost, setCCost] = useState("");
   // shared PIN state
   const [agent, setAgent]         = useState<any>(null);
   const [pin, setPin]             = useState("");
@@ -120,24 +119,6 @@ export default function PosOutsourced({
   const [processing, setProcessing] = useState(false);
   const [error, setError]         = useState("");
 
-  // log form (shop-level + many item rows)
-  const [fSource, setFSource] = useState("");
-  const [fPhone, setFPhone]   = useState("");
-  const [fDate, setFDate]     = useState(todayIso());
-  const [fNotes, setFNotes]   = useState("");
-  const [rows, setRows]       = useState<DraftRow[]>([newRow()]);
-  const [pasteOpen, setPasteOpen] = useState(false);
-  const [pasteText, setPasteText] = useState("");
-  const [fCash, setFCash]     = useState("");
-  const [fMpesa, setFMpesa]   = useState("");
-  const [fRef, setFRef]       = useState("");
-  const [fFunding, setFFunding] = useState<Funding>("shop");
-  const [fFundLabel, setFFundLabel] = useState("");
-
-  // sale form
-  const [sSold, setSSold]         = useState(0);
-  const [sReturned, setSReturned] = useState(0);
-  const [sPrice, setSPrice]       = useState("");
 
   // pay form
   const [pCash, setPCash]   = useState("");
@@ -145,7 +126,9 @@ export default function PosOutsourced({
   const [pRef, setPRef]     = useState("");
   const [pFunding, setPFunding] = useState<Funding>("shop");
   const [pFundLabel, setPFundLabel] = useState("");
-
+  
+  const [availCash, setAvailCash]   = useState<number | null>(null);
+  const [availMpesa, setAvailMpesa] = useState<number | null>(null);
   // ── data ────────────────────────────────────────────────────────
   const fetchItems = useCallback(async () => {
     if (!shop) return;
@@ -160,6 +143,31 @@ export default function PosOutsourced({
   }, [shop]);
 
   useEffect(() => { fetchItems(); }, [fetchItems]);
+
+    useEffect(() => {
+    if (modal !== "pay" || !shop) return;
+    setAvailCash(null); setAvailMpesa(null);
+    const today = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Nairobi" });
+    supabase.rpc("get_shop_balance_as_of", { p_shop_id: shop.id, p_start_date: "2000-01-01", p_end_date: today })
+      .then(({ data }) => {
+        const row = Array.isArray(data) ? data[0] : data;
+        setAvailCash(Number(row?.cash_available ?? 0));
+        setAvailMpesa(Number(row?.mpesa_available ?? 0));
+      });
+  }, [modal, shop]);
+
+    useEffect(() => {
+    if (!shop) return;
+    const refresh = () => { fetchItems(); setPayments({}); };
+    const ch = supabase.channel(`shop-outsourced-${shop.id}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "shop_outsourced_payments", filter: `shop_id=eq.${shop.id}` }, refresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "shop_outsourced_items",    filter: `shop_id=eq.${shop.id}` }, refresh)
+      .subscribe();
+    window.addEventListener("focus", refresh);
+    return () => { supabase.removeChannel(ch); window.removeEventListener("focus", refresh); };
+  }, [shop, fetchItems]);
+
+
   useEffect(() => { setPage(1); }, [search, statusFilter, supplierFilter, dateFilter]);
 
   const fetchPayments = useCallback(async (id: string) => {
@@ -177,7 +185,7 @@ export default function PosOutsourced({
   const resetPin = () => { setAgent(null); setPin(""); setPinError(""); setPinShake(false); };
   const closeModal = () => {
     if (processing) return;
-    setModal(null); setTarget(null); setPayTarget(null); setError(""); resetPin();
+    setModal(null); setPayTarget(null); setCostTarget(null); setError(""); resetPin();
   };
 
   const suppliers = useMemo(
@@ -192,90 +200,42 @@ export default function PosOutsourced({
     [items],
   );
 
-  const openLog = () => {
-    setFSource(""); setFPhone(""); setFDate(todayIso()); setFNotes("");
-    setRows([newRow()]); setPasteOpen(false); setPasteText("");
-    setFCash(""); setFMpesa(""); setFRef(""); setFFunding("shop"); setFFundLabel("");
-    setError(""); resetPin(); setModal("log");
-  };
-  const openSale = (it: OutsourcedItem) => {
-    setTarget(it); setSSold(it.quantity_sold); setSReturned(it.quantity_returned);
-    setSPrice(String(it.unit_price || "")); setError(""); resetPin(); setModal("sale");
-  };
+  
   const openPay = (t: PayTarget) => {
     setPayTarget(t); setPCash(""); setPMpesa(""); setPRef(""); setPFunding("shop"); setPFundLabel("");
     setError(""); resetPin(); setModal("pay");
   };
 
-  // ── draft rows ──────────────────────────────────────────────────
-  const patchRow = (key: number, patch: Partial<DraftRow>) => {
-    setRows(prev => prev.map(r => (r.key === key ? { ...r, ...patch } : r)));
-    setError("");
-  };
-  const addRow = () => setRows(prev => [...prev, newRow()]);
-  const removeRow = (key: number) => setRows(prev => (prev.length === 1 ? [newRow()] : prev.filter(r => r.key !== key)));
-
-  // one item per line:  Product name, qty, cost, sell price
-  const importPasted = () => {
-    const parsed: DraftRow[] = [];
-    for (const line of pasteText.split("\n")) {
-      const parts = line.split(/[,\t]/).map(s => s.trim());
-      if (parts.length < 4 || !parts[0]) continue;
-      const price = parts.pop()!, cost = parts.pop()!, qty = parts.pop()!;
-      parsed.push({ key: ++rowSeq, product: sanitizeText(parts.join(", "), 100), qty: qty.replace(/\D/g, ""), cost: cost.replace(/[^0-9.]/g, ""), price: price.replace(/[^0-9.]/g, "") });
-    }
-    if (parsed.length === 0) { setError("Use one item per line: name, qty, cost, sell price"); return; }
-    setRows(prev => [...prev.filter(r => r.product.trim() || r.qty || r.cost || r.price), ...parsed]);
-    setPasteText(""); setPasteOpen(false); setError("");
+    const openCost = (it: OutsourcedItem) => {
+    setCostTarget(it); setCCost(String(Number(it.unit_cost) || ""));
+    setError(""); resetPin(); setModal("cost");
   };
 
-  const cleanRows = rows.filter(r => r.product.trim() || r.qty || r.cost || r.price);
-  const logTotals = cleanRows.reduce(
-    (a, r) => {
-      const q = parseInt(r.qty) || 0, c = Number(r.cost) || 0, p = Number(r.price) || 0;
-      return { cost: a.cost + q * c, margin: a.margin + q * (p - c), units: a.units + q };
-    },
-    { cost: 0, margin: 0, units: 0 },
-  );
+  const validateCost = (): string => {
+    if (!costTarget) return "";
+    const v = Number(cCost) || 0;
+    if (v <= 0) return "Enter the buying price per unit.";
+    const net = costTarget.quantity - costTarget.quantity_returned;
+    if (net * v < Number(costTarget.amount_paid))
+      return `Cost is below what you already paid (${fmt(Number(costTarget.amount_paid))}).`;
+    return "";
+  };
 
-  // ── actions ─────────────────────────────────────────────────────
-  const handleLog = async (ag: any) => {
-    const cash = Math.round(Number(fCash) || 0);
-    const mpesa = Math.round(Number(fMpesa) || 0);
+  const handleCost = async (_ag: any) => {
+    if (!costTarget) return;
     if (!isOnline) { setError("Needs an internet connection."); resetPin(); return; }
     setProcessing(true);
-    const { error: err } = await supabase.rpc("insert_shop_outsourced_batch", {
-      p_shop_id: shop.id, p_owner_id: shop.owner_id,
-      p_source_shop_name: fSource.trim(), p_source_phone: fPhone.trim() || null,
-      p_taken_date: fDate, p_notes: fNotes.trim() || null,
-      p_logged_by: ag.agent.id, p_logged_by_name: ag.agent.name,
-      p_items: cleanRows.map(r => ({
-        product_name: r.product.trim(), quantity: parseInt(r.qty) || 0,
-        unit_cost: Number(r.cost) || 0, unit_price: Number(r.price) || 0,
-      })),
-      p_cash_amount: cash, p_mpesa_amount: mpesa,
-      p_mpesa_ref: mpesa > 0 ? (fRef.trim() || null) : null,
-      p_funding_source: fFunding, p_funding_label: fFunding === "outside" ? (fFundLabel.trim() || null) : null,
+    const { error: err } = await supabase.rpc("update_outsourced_cost", {
+      p_outsourced_id: costTarget.id,
+      p_unit_cost: Number(cCost) || 0,
     });
     setProcessing(false);
-    if (err) { setError(err.message || "Failed to save."); resetPin(); return; }
-    setModal(null); resetPin(); setError("");
+    if (err) { setError(err.message || "Failed to update cost."); resetPin(); return; }
+    setModal(null); setCostTarget(null); resetPin(); setError("");
     fetchItems();
   };
 
-  const handleSale = async (_ag: any) => {
-    if (!target) return;
-    setProcessing(true);
-    const { error: err } = await supabase.rpc("update_outsourced_sales", {
-      p_id: target.id, p_quantity_sold: sSold, p_quantity_returned: sReturned,
-      p_unit_price: Number(sPrice) || 0,
-    });
-    setProcessing(false);
-    if (err) { setError(err.message || "Failed to update."); resetPin(); return; }
-    setModal(null); setTarget(null); resetPin(); setError("");
-    fetchItems();
-  };
-
+  
   const handlePay = async (ag: any) => {
     if (!payTarget) return;
     const cash = Math.round(Number(pCash) || 0);
@@ -298,29 +258,7 @@ export default function PosOutsourced({
     if (expandedId) fetchPayments(expandedId);
   };
 
-  // ── validation before PIN ───────────────────────────────────────
-  const validateLog = (): string => {
-    if (!fSource.trim()) return "Enter the name of the shop you took the items from.";
-    if (cleanRows.length === 0) return "Add at least one item.";
-    for (let i = 0; i < cleanRows.length; i++) {
-      const r = cleanRows[i], n = `Item ${i + 1}`;
-      if (!r.product.trim()) return `${n}: enter the product name.`;
-      if ((parseInt(r.qty) || 0) < 1) return `${n}: enter a valid quantity.`;
-      if (r.cost === "" || !Number.isFinite(Number(r.cost))) return `${n}: enter the price the shop gave you.`;
-      if (r.price === "" || !Number.isFinite(Number(r.price))) return `${n}: enter your selling price.`;
-    }
-    const paid = Math.round(Number(fCash) || 0) + Math.round(Number(fMpesa) || 0);
-    if (paid > logTotals.cost) return `Payment exceeds the total cost (${fmt(logTotals.cost)}).`;
-    if (paid > 0 && fFunding === "outside" && !fFundLabel.trim()) return "Say whose money paid (outside funds).";
-    return "";
-  };
-  const validateSale = (): string => {
-    if (!target) return "";
-    if (sSold + sReturned > target.quantity) return `Sold + returned cannot exceed ${target.quantity}.`;
-    const newCost = (target.quantity - sReturned) * Number(target.unit_cost);
-    if (newCost < Number(target.amount_paid)) return "Returned quantity would put cost below what you already paid — record a refund from the other shop separately.";
-    return "";
-  };
+ 
   const payOwed = payTarget
     ? payTarget.kind === "item" ? calc(payTarget.item).owed : supplierOwed(payTarget.name)
     : 0;
@@ -330,6 +268,11 @@ export default function PosOutsourced({
     if (tot <= 0) return "Enter a Cash or M-Pesa amount.";
     if (tot > payOwed + 0.01) return `Amount exceeds balance of ${fmt(payOwed)}.`;
     if (pFunding === "outside" && !pFundLabel.trim()) return "Say whose money paid (outside funds).";
+    if (pFunding === "shop") {
+      const c = Math.round(Number(pCash) || 0), m = Math.round(Number(pMpesa) || 0);
+      if (availCash !== null && c > Math.max(0, availCash)) return `Cash exceeds shop till (${fmt(Math.max(0, availCash))}).`;
+      if (availMpesa !== null && m > Math.max(0, availMpesa)) return `M-Pesa exceeds shop till (${fmt(Math.max(0, availMpesa))}).`;
+    }
     return "";
   };
 
@@ -398,7 +341,7 @@ export default function PosOutsourced({
   const errBox = (msg: string) => (
     <div style={{ color: theme.accent.red, fontSize: 11, fontFamily: mono, background: "rgba(248,113,113,0.08)", border: "1px solid rgba(248,113,113,0.2)", borderRadius: 8, padding: "8px 12px" }}>⚠ {msg}</div>
   );
-  const stepBtn: React.CSSProperties = { width: 30, height: 30, borderRadius: 7, background: "rgba(255,255,255,0.06)", border: `1px solid ${theme.border.default}`, color: theme.text.primary, fontSize: 16, cursor: "pointer" };
+ 
 
   const Header = ({ title, sub }: { title: string; sub: string }) => (
     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -468,11 +411,7 @@ export default function PosOutsourced({
         ))}
       </div>
 
-      <div style={{ display: "flex", justifyContent: "center" }}>
-        <button onClick={openLog} style={{ padding: "9px 20px", background: "rgba(167,139,250,0.12)", border: "1px solid rgba(167,139,250,0.4)", borderRadius: 50, color: "#a78bfa", fontFamily: theme.font.display, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
-          + Log Outsourced Items
-        </button>
-      </div>
+      
 
       {/* summary cards */}
       <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "repeat(4, 1fr)", gap: isMobile ? 8 : 12 }}>
@@ -538,7 +477,7 @@ export default function PosOutsourced({
         <div style={{ textAlign: "center", padding: "50px 20px", background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 16 }}>
           <div style={{ fontSize: 44, opacity: 0.2, marginBottom: 12 }}>🏬</div>
           <div style={{ color: theme.text.muted, fontSize: 13, fontFamily: mono }}>No outsourced items yet</div>
-          <div style={{ color: theme.text.muted, fontSize: 11, fontFamily: mono, marginTop: 5, opacity: 0.6 }}>Log items you take from other shops to sell</div>
+          <div style={{ color: theme.text.muted, fontSize: 11, fontFamily: mono, marginTop: 5, opacity: 0.6 }}>Items you sell with "Sell item not in stock" appear here automatically</div>
         </div>
       ) : filtered.length === 0 ? (
         <div style={{ textAlign: "center", padding: "50px 20px", background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 16 }}>
@@ -642,9 +581,9 @@ export default function PosOutsourced({
                       {it.notes && <div style={{ fontSize: 11, fontFamily: mono, color: theme.text.secondary, fontStyle: "italic" }}>📝 {it.notes}</div>}
 
                       <div style={{ display: "flex", gap: 8 }}>
-                        <button onClick={e => { e.stopPropagation(); openSale(it); }}
+                        <button onClick={e => { e.stopPropagation(); openCost(it); }}
                           style={{ flex: 1, padding: "9px 10px", background: "rgba(6,182,212,0.1)", border: "1px solid rgba(6,182,212,0.35)", borderRadius: 9, color: theme.accent.cyan, fontFamily: mono, fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
-                          🛒 Update Sales / Return
+                          ✏️ Edit Cost
                         </button>
                         {c.owed > 0 && (
                           <button onClick={e => { e.stopPropagation(); openPay({ kind: "item", item: it }); }}
@@ -701,171 +640,36 @@ export default function PosOutsourced({
         </>
       )}
 
-      {/* ══ LOG MODAL (many items) ══ */}
-      {modal === "log" && (
-        <div style={overlay} onClick={e => { if (e.target === e.currentTarget) closeModal(); }}>
-          <div style={card}>
-            <Header title="Log Outsourced Items" sub="Everything taken from one shop in one go · PIN required" />
 
-            <div>
-              <label style={lbl}>Shop you took them from</label>
-              <input className="ki" list="outsourced-suppliers" value={fSource}
-                onChange={e => { setFSource(sanitizeText(e.target.value, 80)); setError(""); }} placeholder="e.g. Mama Njeri Electronics" />
-              <datalist id="outsourced-suppliers">{suppliers.map(s => <option key={s} value={s} />)}</datalist>
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-              <div>
-                <label style={lbl}>Their phone (optional)</label>
-                <input className="ki" type="tel" value={fPhone} onChange={e => setFPhone(sanitizeText(e.target.value, 20))} placeholder="0712345678" />
-              </div>
-              <div>
-                <label style={lbl}>Date taken</label>
-                <input className="ki" type="date" value={fDate} max={todayIso()} onChange={e => setFDate(e.target.value)} style={{ width: "100%", boxSizing: "border-box" }} />
-              </div>
-            </div>
-
-            {/* items */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <label style={{ ...lbl, marginBottom: 0 }}>Items ({cleanRows.length || rows.length})</label>
-                <button type="button" onClick={() => { setPasteOpen(v => !v); setError(""); }}
-                  style={{ background: "transparent", border: `1px solid ${theme.border.default}`, borderRadius: 7, padding: "3px 9px", color: theme.text.muted, fontFamily: mono, fontSize: 10, cursor: "pointer" }}>
-                  📋 {pasteOpen ? "Hide paste" : "Paste a list"}
-                </button>
-              </div>
-
-              {pasteOpen && (
-                <div style={{ border: "1px dashed rgba(167,139,250,0.4)", borderRadius: 10, padding: 10, display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div style={{ fontSize: 10, fontFamily: mono, color: theme.text.muted, lineHeight: 1.5 }}>
-                    One item per line: <strong>name, qty, cost, sell price</strong><br />e.g. Phone charger, 10, 350, 500
-                  </div>
-                  <textarea className="ki" rows={4} value={pasteText} onChange={e => setPasteText(e.target.value)} style={{ resize: "vertical", lineHeight: 1.5 }} />
-                  <button type="button" onClick={importPasted}
-                    style={{ padding: "8px", borderRadius: 8, background: "rgba(167,139,250,0.15)", border: "1px solid rgba(167,139,250,0.4)", color: "#a78bfa", fontFamily: mono, fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
-                    Add these items
-                  </button>
-                </div>
-              )}
-
-              {rows.map((r, idx) => {
-                const q = parseInt(r.qty) || 0, co = Number(r.cost) || 0, pr = Number(r.price) || 0;
-                return (
-                  <div key={r.key} style={{ border: `1px solid ${theme.border.default}`, borderRadius: 10, padding: 10, background: "rgba(255,255,255,0.02)", display: "flex", flexDirection: "column", gap: 8 }}>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                      <span style={{ fontSize: 10, fontFamily: mono, color: theme.text.muted, flexShrink: 0 }}>#{idx + 1}</span>
-                      <input className="ki" value={r.product} onChange={e => patchRow(r.key, { product: sanitizeText(e.target.value, 100) })} placeholder="Product name" style={{ flex: 1 }} />
-                      <button type="button" onClick={() => removeRow(r.key)} aria-label="Remove item"
-                        style={{ background: "transparent", border: "none", color: "#f87171", fontSize: 16, cursor: "pointer", padding: "2px 6px" }}>✕</button>
-                    </div>
-                    <div style={{ display: "grid", gridTemplateColumns: "0.7fr 1fr 1fr", gap: 8 }}>
-                      <input className="ki" type="text" inputMode="numeric" value={r.qty} onChange={e => patchRow(r.key, { qty: sanitizeInteger(e.target.value, 99999) })} placeholder="Qty" />
-                      <input className="ki" type="text" inputMode="numeric" value={r.cost} onChange={e => patchRow(r.key, { cost: sanitizeAmount(e.target.value) })} placeholder="Cost / unit" />
-                      <input className="ki" type="text" inputMode="numeric" value={r.price} onChange={e => patchRow(r.key, { price: sanitizeAmount(e.target.value) })} placeholder="Sell / unit" />
-                    </div>
-                    {q > 0 && co > 0 && (
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, fontFamily: mono, color: theme.text.muted }}>
-                        <span>Cost {fmt(q * co)}</span>
-                        <span style={{ color: pr >= co ? "#34d399" : "#f87171" }}>Margin {fmt(q * (pr - co))}</span>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-
-              <button type="button" onClick={addRow}
-                style={{ padding: "9px", borderRadius: 9, background: "transparent", border: `1px dashed ${theme.border.default}`, color: theme.accent.cyan, fontFamily: mono, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
-                + Add another item
-              </button>
-            </div>
-
-            {logTotals.cost > 0 && (
-              <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 12px", background: "rgba(167,139,250,0.06)", border: "1px solid rgba(167,139,250,0.25)", borderRadius: 9, fontFamily: mono, fontSize: 11 }}>
-                <span style={{ color: theme.text.muted }}>{cleanRows.length} item{cleanRows.length !== 1 ? "s" : ""} · {logTotals.units} units · <strong style={{ color: theme.text.primary }}>{fmt(logTotals.cost)}</strong></span>
-                <span style={{ color: logTotals.margin >= 0 ? "#34d399" : "#f87171" }}>Margin {fmt(logTotals.margin)}</span>
-              </div>
-            )}
-
-            {/* payment */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <label style={{ ...lbl, marginBottom: 0 }}>Paid already? (leave empty = pending)</label>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                <input className="ki" type="text" inputMode="numeric" value={fCash} onChange={e => { setFCash(sanitizeAmount(e.target.value)); setError(""); }} placeholder="💵 Cash" />
-                <input className="ki" type="text" inputMode="numeric" value={fMpesa} onChange={e => { setFMpesa(sanitizeAmount(e.target.value)); setError(""); }} placeholder="📱 M-Pesa" />
-              </div>
-              {(Number(fMpesa) || 0) > 0 && (
-                <input className="ki" value={fRef} onChange={e => setFRef(sanitizeCode(e.target.value, 20))} placeholder="M-Pesa ref (optional)" maxLength={20} spellCheck={false} />
-              )}
-              {((Number(fCash) || 0) + (Number(fMpesa) || 0)) > 0 && fundingBlock(fFunding, setFFunding, fFundLabel, setFFundLabel)}
-            </div>
-
-            <div>
-              <label style={lbl}>Notes (optional)</label>
-              <textarea className="ki" rows={2} value={fNotes} onChange={e => setFNotes(sanitizeText(e.target.value, 200))} placeholder="e.g. Return unsold by Friday" style={{ resize: "none", lineHeight: 1.5 }} />
-            </div>
-
-            {error && errBox(error)}
-
-            {!agent ? identityBlock(validateLog, "Who is logging this?") : (
-              <PinModal
-                agent={agent} pin={pin} setPin={setPin} pinError={pinError} setPinError={setPinError}
-                pinShake={pinShake} setPinShake={setPinShake} processing={processing}
-                onVerify={handleLog} onClose={resetPin}
-                title="Confirm Outsourced Items"
-                subtitle={`${agent.agent.name} · ${fSource} · ${cleanRows.length} item${cleanRows.length !== 1 ? "s" : ""} · ${fmt(logTotals.cost)}`}
-              />
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ══ SALES / RETURN MODAL ══ */}
-      {modal === "sale" && target && (() => {
-        const preview = { ...target, quantity_sold: sSold, quantity_returned: sReturned, unit_price: Number(sPrice) || 0 };
-        const c = calc(preview);
-        const stepper = (val: number, set: (n: number) => void, max: number) => (
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <button style={stepBtn} onClick={() => set(Math.max(0, val - 1))}>−</button>
-            <input type="text" inputMode="numeric" value={val}
-              onChange={e => set(Math.max(0, Math.min(max, parseInt(e.target.value) || 0)))}
-              style={{ width: 56, textAlign: "center", padding: "5px 6px", background: theme.bg.base, border: `1px solid ${theme.border.default}`, borderRadius: 7, color: theme.text.primary, fontFamily: mono, fontSize: 13, outline: "none" }} />
-            <button style={stepBtn} onClick={() => set(Math.min(max, val + 1))}>+</button>
-          </div>
-        );
+                   {/* ══ EDIT COST MODAL ══ */}
+      {modal === "cost" && costTarget && (() => {
+        const v = Number(cCost) || 0;
+        const net = costTarget.quantity - costTarget.quantity_returned;
         return (
           <div style={overlay} onClick={e => { if (e.target === e.currentTarget) closeModal(); }}>
             <div style={card}>
-              <Header title="Update Sales / Return" sub={`${target.product_name} · from ${target.source_shop_name}`} />
-              <div style={{ fontSize: 11, fontFamily: mono, color: theme.text.muted }}>Took {target.quantity} · cost {fmt(Number(target.unit_cost))}/unit</div>
-
-              <div>
-                <label style={lbl}>Total sold so far</label>
-                {stepper(sSold, n => { setSSold(n); setError(""); }, target.quantity - sReturned)}
+              <Header title="Edit Buying Price" sub={`${costTarget.product_name} · from ${costTarget.source_shop_name}`} />
+              <div style={{ fontSize: 11, fontFamily: mono, color: theme.text.muted }}>
+                Took {net} · already paid {fmt(Number(costTarget.amount_paid))}
               </div>
               <div>
-                <label style={lbl}>Returned to {target.source_shop_name}</label>
-                {stepper(sReturned, n => { setSReturned(n); setError(""); }, target.quantity - sSold)}
-                <div style={{ fontSize: 9, fontFamily: mono, color: theme.text.muted, marginTop: 4 }}>Returned items are no longer owed to the shop.</div>
+                <label style={lbl}>Buying price per unit (KSh)</label>
+                <input className="ki" type="text" inputMode="numeric" value={cCost}
+                  onChange={e => { setCCost(sanitizeAmount(e.target.value)); setError(""); }} placeholder="0" />
               </div>
-              <div>
-                <label style={lbl}>Selling price / unit</label>
-                <input className="ki" type="text" inputMode="numeric" value={sPrice} onChange={e => { setSPrice(sanitizeAmount(e.target.value)); setError(""); }} />
-              </div>
-
-              <div style={{ padding: "10px 12px", background: "rgba(255,255,255,0.03)", border: `1px solid ${theme.border.default}`, borderRadius: 10, fontFamily: mono, fontSize: 11, display: "flex", flexDirection: "column", gap: 4 }}>
-                <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ color: theme.text.muted }}>In hand</span><span>{c.inHand}</span></div>
-                <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ color: theme.text.muted }}>Sales</span><span style={{ color: "#34d399" }}>{fmt(c.revenue)}</span></div>
-                <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ color: theme.text.muted }}>Now owed to shop</span><span style={{ color: "#f87171" }}>{fmt(c.owed)}</span></div>
-                <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700 }}><span style={{ color: theme.text.muted }}>Profit</span><span style={{ color: c.profit >= 0 ? "#34d399" : "#f87171" }}>{fmt(c.profit)}</span></div>
-              </div>
-
+              {v > 0 && (
+                <div style={{ display: "flex", justifyContent: "space-between", padding: "9px 12px", background: "rgba(255,255,255,0.03)", border: `1px solid ${theme.border.default}`, borderRadius: 9, fontFamily: mono, fontSize: 11 }}>
+                  <span style={{ color: theme.text.muted }}>New total cost</span>
+                  <strong>{fmt(net * v)}</strong>
+                </div>
+              )}
               {error && errBox(error)}
-
-              {!agent ? identityBlock(validateSale, "Confirm your identity") : (
+              {!agent ? identityBlock(validateCost, "Who is editing?") : (
                 <PinModal
                   agent={agent} pin={pin} setPin={setPin} pinError={pinError} setPinError={setPinError}
                   pinShake={pinShake} setPinShake={setPinShake} processing={processing}
-                  onVerify={handleSale} onClose={resetPin}
-                  title="Confirm Update" subtitle={`${target.product_name} · ${sSold} sold · ${sReturned} returned`}
+                  onVerify={handleCost} onClose={resetPin}
+                  title="Confirm Price Change" subtitle={`${costTarget.product_name} · ${fmt(v)} / unit`}
                 />
               )}
             </div>
@@ -916,6 +720,18 @@ export default function PosOutsourced({
               )}
 
               {fundingBlock(pFunding, setPFunding, pFundLabel, setPFundLabel)}
+
+              {pFunding === "shop" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {([["💵 Cash available", availCash], ["📱 M-Pesa available", availMpesa]] as const).map(([l, v]) => (
+                    <div key={l} style={{ display: "flex", justifyContent: "space-between", padding: "8px 12px", background: "rgba(255,255,255,0.03)", border: `1px solid ${theme.border.default}`, borderRadius: 9, fontFamily: mono, fontSize: 11 }}>
+                      <span style={{ color: theme.text.muted }}>{l}</span>
+                      <strong style={{ color: "#34d399" }}>{v === null ? "…" : fmt(Math.max(0, v))}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+
 
               {error && errBox(error)}
 
