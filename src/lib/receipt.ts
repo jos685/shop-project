@@ -231,6 +231,8 @@ export function receiptFilename(businessName: string, ref: string): string {
 }
 
 const ksh = (n: number) => `KSh ${Math.round(n).toLocaleString("en-KE")}`;
+/** Bare number for table cells (the Total row carries the "KSh"). */
+const num = (n: number) => Number(n).toLocaleString("en-KE", { maximumFractionDigits: 2 });
 
 const esc = (s: string) =>
   String(s ?? "").replace(/[&<>"']/g, c =>
@@ -276,25 +278,31 @@ export const RECEIPT_CSS = `
 .rc-logo { display: block; margin: 0 auto 10px; max-height: 54px; max-width: 130px; object-fit: contain; border-radius: 8px; }
 .rc-biz { font-size: 19px; font-weight: 800; color: #0f172a; line-height: 1.2; word-break: break-word; }
 .rc-tag { margin-top: 4px; font-size: 12px; color: #64748b; }
-.rc-phone { margin-top: 6px; font-size: 13px; font-weight: 600; color: #475569; }
+.rc-addr { margin-top: 4px; font-size: 12px; color: #475569; }
+.rc-phone { margin-top: 4px; font-size: 13px; font-weight: 600; color: #475569; }
 .rc-div { border-top: 1.5px dashed #cbd5e1; margin: 14px 0; }
 .rc-row { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 5px; }
 .rc-k { color: #64748b; flex-shrink: 0; }
 .rc-v { font-weight: 600; color: #0f172a; text-align: right; word-break: break-word; }
 .rc-v.warn { color: #b45309; }
-.rc-th, .rc-item { display: grid; grid-template-columns: minmax(0, 1fr) 50px 98px; column-gap: 8px; align-items: baseline; }
-.rc-th { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid #e2e8f0; font-size: 11px; font-weight: 600; color: #64748b; }
+.rc-th, .rc-item { display: grid; grid-template-columns: minmax(0, 1fr) 28px 58px 70px; column-gap: 6px; align-items: baseline; }
+.rc-th { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1.5px solid #94a3b8; font-size: 11.5px; font-weight: 800; color: #0f172a; }
 .rc-th span:nth-child(2), .rc-item .q { text-align: center; }
-.rc-th span:last-child, .rc-item .a { text-align: right; }
+.rc-th span:nth-child(n+3), .rc-item .p, .rc-item .a { text-align: right; }
+.rc-item { margin-bottom: 8px; font-size: 13.5px; }
+.rc-item .n { min-width: 0; font-weight: 500; color: #334155; word-break: break-word; }
+.rc-item .q, .rc-item .p { color: #334155; font-variant-numeric: tabular-nums; }
+.rc-item .a { font-weight: 700; color: #0f172a; font-variant-numeric: tabular-nums; }
+.rc-tot { margin-top: 10px; padding-top: 10px; border-top: 1.5px solid #94a3b8; }
 .rc-item { margin-bottom: 8px; font-size: 14px; }
 .rc-item .n { min-width: 0; font-weight: 500; color: #334155; word-break: break-word; }
 .rc-item .q { color: #334155; font-variant-numeric: tabular-nums; }
 .rc-item .a { font-weight: 600; color: #0f172a; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .rc-sub { display: flex; justify-content: space-between; margin-bottom: 4px; color: #64748b; font-variant-numeric: tabular-nums; }
 .rc-sub.neg span:last-child { color: #dc2626; font-weight: 600; }
-.rc-total { display: flex; justify-content: space-between; align-items: baseline; margin-top: 12px; }
-.rc-total .l { font-size: 15px; font-weight: 800; color: #0f172a; }
-.rc-total .v { font-size: 26px; font-weight: 900; color: #ea580c; font-variant-numeric: tabular-nums; }
+.rc-total { display: flex; justify-content: space-between; align-items: baseline; margin-top: 8px; }
+.rc-total .l { font-size: 14px; font-weight: 800; color: #0f172a; }
+.rc-total .v { font-size: 17px; font-weight: 800; color: #ea580c; font-variant-numeric: tabular-nums; }
 .rc-credit { margin-top: 14px; padding: 10px 12px; border: 1.5px dashed #f87171; border-radius: 8px; background: #fef2f2; color: #b91c1c; }
 .rc-credit .t { margin-bottom: 6px; font-size: 12px; font-weight: 800; }
 .rc-credit .r { display: flex; justify-content: space-between; margin-bottom: 3px; font-variant-numeric: tabular-nums; }
@@ -316,9 +324,9 @@ export function receiptBodyHtml(d: ReceiptData, biz: ReceiptBiz, logoSrc: string
     `<div class="rc-row"><span class="rc-k">${esc(k)}</span><span class="rc-v ${cls}">${esc(v)}</span></div>`;
 
   const items =
-    `<div class="rc-th"><span>Product</span><span>Quantity</span><span>Amount</span></div>` +
+    `<div class="rc-th"><span>Product</span><span>Qty</span><span>Price</span><span>Amount</span></div>` +
     d.items.map(it =>
-      `<div class="rc-item"><div class="n">${esc(it.name)}</div><div class="q">${it.qty}</div><div class="a">${ksh(it.total)}</div></div>`
+      `<div class="rc-item"><div class="n">${esc(it.name)}</div><div class="q">${it.qty}</div><div class="p">${num(it.unitPrice)}</div><div class="a">${num(it.total)}</div></div>`
     ).join("");
 
   const totals = totalsRows(d).map(r =>
@@ -340,6 +348,7 @@ export function receiptBodyHtml(d: ReceiptData, biz: ReceiptBiz, logoSrc: string
     ${logoSrc ? `<img class="rc-logo" src="${logoSrc}" alt="" />` : ""}
     ${name ? `<div class="rc-biz">${esc(name)}</div>` : ""}
     ${p.tagline ? `<div class="rc-tag">${esc(p.tagline)}</div>` : ""}
+    ${biz.location ? `<div class="rc-addr">${esc(biz.location)}</div>` : ""}
     ${biz.phone ? `<div class="rc-phone">${esc(biz.phone)}</div>` : ""}
   </div>
 
@@ -350,10 +359,10 @@ export function receiptBodyHtml(d: ReceiptData, biz: ReceiptBiz, logoSrc: string
 
   <div class="rc-div"></div>
   ${items}
-
-  <div class="rc-div"></div>
-  ${totals}
-  <div class="rc-total"><span class="l">Total</span><span class="v">${ksh(d.total)}</span></div>
+  <div class="rc-tot">
+    ${totals}
+    <div class="rc-total"><span class="l">Total</span><span class="v">${ksh(d.total)}</span></div>
+  </div>
   ${credit}
 
   <div class="rc-div"></div>
@@ -393,6 +402,7 @@ export function receiptToText(d: ReceiptData, biz: ReceiptBiz): string {
 
   out.push(`*${name || "Receipt"}*`);
   if (p.tagline) out.push(p.tagline);
+  if (biz.location) out.push(biz.location);
   if (biz.phone) out.push(biz.phone);
   out.push("");
   out.push(`Receipt: ${d.ref}`);
@@ -400,8 +410,8 @@ export function receiptToText(d: ReceiptData, biz: ReceiptBiz): string {
   out.push(`Served by: ${d.sellerName}`);
   out.push(line);
 
-  out.push("*Product | Quantity | Amount*");
-  for (const it of d.items) out.push(`${it.name} | ${it.qty} | ${ksh(it.total)}`);
+  out.push("*Product | Qty | Price | Amount (KSh)*");
+  for (const it of d.items) out.push(`${it.name} | ${it.qty} | ${num(it.unitPrice)} | ${num(it.total)}`);
   out.push(line);
 
   for (const r of totalsRows(d)) out.push(`${r.label}: ${r.negative ? "-" : ""}${ksh(r.value)}`);
@@ -524,6 +534,7 @@ export async function receiptToPdf(
   y += 2;
   if (biz.businessName) centered(biz.businessName, 16, "bold", dark, 6.5);
   if (p.tagline)        centered(p.tagline, 9, "normal", muted, 4.5);
+  if (biz.location)     centered(biz.location, 9, "normal", muted, 4.5);
   if (biz.phone)        { y += 1; centered(biz.phone, 10, "bold", muted, 5); }
   rule();
 
@@ -533,22 +544,25 @@ export async function receiptToPdf(
   row("Served by", d.sellerName);
   rule();
 
-  // ── Items: Product | Quantity | Amount ──
-  const qtyX = PAGE_W - M - 38;
+  // ── Items: Product | Qty | Price | Amount ──
+  const amountX = PAGE_W - M;
+  const priceX  = amountX - 25;
+  const qtyX    = priceX - 25;
   ensure(16);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(9);
-  doc.setTextColor(muted[0], muted[1], muted[2]);
+  doc.setTextColor(dark[0], dark[1], dark[2]);
   doc.text("Product", M, y);
-  doc.text("Quantity", qtyX, y, { align: "center" });
-  doc.text("Amount", PAGE_W - M, y, { align: "right" });
+  doc.text("Qty", qtyX, y, { align: "center" });
+  doc.text("Price", priceX, y, { align: "right" });
+  doc.text("Amount", amountX, y, { align: "right" });
   y += 2.5;
-  doc.setDrawColor(226, 232, 240);
+  doc.setDrawColor(148, 163, 184);
   doc.line(M, y, PAGE_W - M, y);
   y += 6;
 
   for (const it of d.items) {
-    const nameLines = doc.splitTextToSize(it.name, W - 52) as string[];
+    const nameLines = doc.splitTextToSize(it.name, qtyX - 8 - M) as string[];
     const rowH = Math.max(6, nameLines.length * 5);
     ensure(rowH + 2);
     doc.setFont("helvetica", "normal");
@@ -556,11 +570,16 @@ export async function receiptToPdf(
     doc.setTextColor(dark[0], dark[1], dark[2]);
     doc.text(nameLines, M, y);
     doc.text(String(it.qty), qtyX, y, { align: "center" });
+    doc.text(num(it.unitPrice), priceX, y, { align: "right" });
     doc.setFont("helvetica", "bold");
-    doc.text(ksh(it.total), PAGE_W - M, y, { align: "right" });
+    doc.text(num(it.total), amountX, y, { align: "right" });
     y += rowH;
   }
-  rule();
+  // The totals below are the last rows of this table.
+  y += 1;
+  doc.setDrawColor(148, 163, 184);
+  doc.line(M, y, PAGE_W - M, y);
+  y += 7;
 
   // ── Totals ──
   for (const r of totalsRows(d)) {
@@ -569,10 +588,10 @@ export async function receiptToPdf(
   ensure(14);
   y += 2;
   doc.setFont("helvetica", "bold");
-  doc.setFontSize(13);
+  doc.setFontSize(12);
   doc.setTextColor(dark[0], dark[1], dark[2]);
   doc.text("Total", M, y);
-  doc.setFontSize(18);
+  doc.setFontSize(14);
   doc.setTextColor(accent[0], accent[1], accent[2]);
   doc.text(ksh(d.total), PAGE_W - M, y, { align: "right" });
   y += 10;

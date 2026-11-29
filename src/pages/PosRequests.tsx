@@ -8,6 +8,8 @@ import { useNetwork } from "../context/NetworkContext";
 import { supabase } from "../lib/supabase";
 import { sanitizeInteger, sanitizeText, sanitizeAmount, sanitizeCode } from "../lib/sanitize";
 import { enqueueRequest, enqueueExpense, getMiscQueue, type QueuedRequest, type QueuedExpense } from "../lib/offlineQueue";
+import { normalizeCustomerKey, logCreditReminder } from "../lib/creditReminders";
+import PosOutsourced from "./PosOutsourced";
 
 
 // Signed net position for a single sale.
@@ -106,6 +108,11 @@ function buildBalanceTimeline(
 
 
 const fmt = (n: number) => `KSh ${n.toLocaleString()}`;
+
+const todayLocal = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
 
 function expenseBucketize(expenses: Expense[], range: ChartRange): { label: string; value: number }[] {
   const { start, end } = getChartRangeBounds(range);
@@ -431,7 +438,7 @@ function useWindowWidth() {
 
 type RequestType = "stock_request" | "damage_report" | "demand_report" | "message";
 type RequestStatus = "pending" | "approved" | "rejected";
-type ActiveTab = "requests" | "expenses" | "credit";
+type ActiveTab = "requests" | "expenses" | "credit" | "outsourced";
 type ExpenseSource = "shop" | "owner" | "loan" | "other";
 
 interface ShopRequest {
@@ -782,8 +789,8 @@ function RangeChips({ range, setRange, theme }: {
      
     
     //Expenses
-    const [expenseDate, setExpenseDate] = useState<string>(new Date().toISOString().split('T')[0]);
-    const [expenseEndDate, setExpenseEndDate] = useState<string>(new Date().toISOString().split('T')[0]);
+    const [expenseDate, setExpenseDate] = useState<string>(todayLocal());
+    const [expenseEndDate, setExpenseEndDate] = useState<string>(todayLocal());
 
     // ── Replace (exchange) for credit sales ───────────────────
     const [replaceTarget,   setReplaceTarget]   = useState<CreditSale | null>(null);
@@ -893,16 +900,6 @@ function RangeChips({ range, setRange, theme }: {
     const [payPinShake,    setPayPinShake]    = useState(false);
     const [payProcessing,  setPayProcessing]  = useState(false);
     const [payError,       setPayError]       = useState("");
-
-    // ── Delete unpaid credit state ────────────────────────────────────────
-    const [deleteGroup,      setDeleteGroup]      = useState<CustomerCreditGroup | null>(null);
-    const [deleteAgent,      setDeleteAgent]      = useState<ShopAgent | null>(null);
-    const [deletePin,        setDeletePin]        = useState("");
-    const [deletePinError,   setDeletePinError]   = useState("");
-    const [deletePinShake,   setDeletePinShake]   = useState(false);
-    const [deleteProcessing, setDeleteProcessing] = useState(false);
-    const [deleteError,      setDeleteError]      = useState("");
-    const [deleteMode,       setDeleteMode]       = useState<"unpaid" | "all">("unpaid");
 
     const [returnTarget,       setReturnTarget]       = useState<CreditSale | null>(null);
     const [returnRefundMethod, setReturnRefundMethod] = useState<"cash" | "mpesa" | "split">("cash");
@@ -1347,8 +1344,8 @@ const handleLogExpense = async (agent: ShopAgent) => {
     setExpDesc(""); setExpCashAmount(""); setExpMpesaAmount(""); setExpAgent(null);
     setExpPin(""); setExpError(""); setExpProcessing(false);
     setExpSource("shop"); setExpSourceLabel("");   // ← reset source too
-    setExpenseDate(new Date().toISOString().split('T')[0]);
-    setExpenseEndDate(new Date().toISOString().split('T')[0]);
+    setExpenseDate(todayLocal());
+    setExpenseEndDate(todayLocal());
     setExpDatePreset("today");
     return;
   }
@@ -1375,8 +1372,8 @@ const handleLogExpense = async (agent: ShopAgent) => {
   setExpDesc(""); setExpCashAmount(""); setExpMpesaAmount(""); setExpAgent(null);
   setExpPin(""); setExpError(""); setExpProcessing(false);
   setExpSource("shop"); setExpSourceLabel("");   // ← reset source too
-  setExpenseDate(new Date().toISOString().split('T')[0]);
-  setExpenseEndDate(new Date().toISOString().split('T')[0]);
+  setExpenseDate(todayLocal());
+  setExpenseEndDate(todayLocal());
   setExpDatePreset("today");
   fetchExpenses();
 };
@@ -1415,8 +1412,8 @@ const handleLogExpense = async (agent: ShopAgent) => {
   setLogOpen(false);
   setExpDesc(""); setExpCashAmount(""); setExpMpesaAmount(""); setExpAgent(null);
   setExpPin(""); setExpPinError(""); setExpError(""); setExpProcessing(false);
-  setExpenseDate(new Date().toISOString().split('T')[0]);  
-  setExpenseEndDate(new Date().toISOString().split('T')[0]);
+  setExpenseDate(todayLocal());  
+  setExpenseEndDate(todayLocal());
   setExpDatePreset("today");
   resetPinLockout();
   setExpSource("shop");
@@ -1581,49 +1578,8 @@ const applyExpDatePreset = (preset: "today" | "week" | "month" | "year" | "custo
     resetPinLockout();
   };
 
-  const resetDeleteModal = () => {
-    setDeleteGroup(null);
-    setDeleteAgent(null);
-    setDeletePin(""); setDeletePinError("");
-    setDeleteMode("unpaid");
-    setDeleteError(""); setDeleteProcessing(false);
-    resetPinLockout();
-  };
+ 
 
-   const handleDeleteUnpaid = async (agent: ShopAgent) => {
-    if (!deleteGroup || !shop) return;
-    if (!isOnline) { setDeleteError("Deletion requires an internet connection."); return; }
-
-    const saleIds = deleteMode === "all"
-      ? deleteGroup.sales.map(s => s.id)
-      : deleteGroup.sales
-          .filter(s => s.status === "pending" || s.status === "partial")
-          .map(s => s.id);
-
-    if (saleIds.length === 0) { setDeleteError("Nothing to delete."); return; }
-
-    setDeleteProcessing(true);
-    try {
-      // CHANGED: Instead of deleting, we mark them as "deletion_requested"
-      const { error } = await supabase
-        .from("shop_credit_sales")
-        .update({ 
-          deletion_requested_at: new Date().toISOString(),
-          deletion_requested_by: agent.agent.name
-        })
-        .in("id", saleIds);
-
-      if (error) throw error;
-
-      resetDeleteModal();
-      setExpandedCustomerKey(null);
-      fetchCreditSales();
-      // Optional: Show a success message like "Deletion request sent to owner"
-    } catch (e: any) {
-      setDeleteError(e?.message || "Unknown error");
-      setDeleteProcessing(false);
-    }
-  };
 
   // ── Load stock for the replacement picker ─────────────────
 const loadReplaceStock = useCallback(async () => {
@@ -2243,6 +2199,19 @@ function getGroupShopOwes(group: CustomerCreditGroup): number {
         },
       });
       if (data?.sent) {
+        
+      logCreditReminder({
+        ownerId: shop.owner_id,
+        shopId: shop.id,
+        source: "shop",
+        customerKey: normalizeCustomerKey(sendStmtGroup.customer_phone, sendStmtGroup.customer_name),
+        customerName: sendStmtGroup.customer_name,
+        customerPhone: sendStmtGroup.customer_phone,
+        sentTo: phone,
+        balanceDue,
+        saleIds: openSales.map(s => s.id),
+        sentByName: openSales[0]?.seller_name ?? null,
+      });
         setSendStmtSent(true);
         setTimeout(() => { setSendStmtGroup(null); setSendStmtSent(false); setSendStmtPhone(""); }, 1500);
       } else {
@@ -2490,25 +2459,12 @@ function getGroupShopOwes(group: CustomerCreditGroup): number {
     );
   };
 
-  const SelectedAgentRow = ({ agent, onClear }: { agent: ShopAgent; onClear: () => void }) => (
-    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-        <div style={{ width: 32, height: 32, borderRadius: "50%", background: "rgba(6,182,212,0.15)", border: "1px solid rgba(6,182,212,0.3)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700, fontSize: 13, color: theme.accent.cyan, flexShrink: 0 }}>
-          {agent.agent.avatar || agent.agent.name.charAt(0).toUpperCase()}
-        </div>
-        <span style={{ fontFamily: theme.font.mono, fontSize: 13, color: theme.accent.cyan }}>{agent.agent.name}</span>
-      </div>
-      <button onClick={onClear} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 7, padding: "4px 10px", color: theme.text.muted, fontFamily: theme.font.mono, fontSize: 10, cursor: "pointer" }}>
-        Change
-      </button>
-    </div>
-  );
-
   // ── Tab labels ────────────────────────────────────────────────────────
     // ── Tab labels ────────────────────────────────────────────────────────
   const tabs: { key: ActiveTab; label: string }[] = [
     { key: "credit",   label: `📝 Credit (${openCredit.length})` },
     { key: "expenses", label: `💸 Expenses (${expenses.length})` },
+    { key: "outsourced", label: "🏬 Outsourced" },
     { key: "requests", label: `📋 Requests${pendingCount > 0 ? ` (${pendingCount})` : ""}` },
   ];
 
@@ -3113,6 +3069,11 @@ ${theme.kiCss}
   </div>
 )}
 
+{activeTab === "outsourced" && (
+  <PosOutsourced shop={shop} agents={agents} isMobile={isMobile} isOnline={isOnline}
+    AgentList={AgentList} PinModal={PinModal} />
+)}
+
             {/* ══ CREDIT TAB ══ */}
       {activeTab === "credit" && (
         <div style={{ padding: isMobile ? "16px 16px 100px" : "24px 40px 100px", display: "flex", flexDirection: "column", gap: 14 }}>     
@@ -3472,34 +3433,7 @@ ${theme.kiCss}
                               </button>
                             </>
                           )}
-                          <button
-                            onClick={() => {
-                              setDeleteGroup(group);
-                              setDeleteAgent(null);
-                              setDeletePin(""); setDeletePinError("");
-                              setDeleteError("");
-                              setDeleteMode("unpaid");
-                            }}
-                            title={group.hasOpen ? "Delete credit sales" : "Delete all credit history for this customer"}
-                            style={{
-                              flex: group.hasOpen ? 0 : 1,
-                              minWidth: group.hasOpen ? 44 : undefined,
-                              padding: "10px 14px",
-                              background: "rgba(248,113,113,0.08)",
-                              border: "1px solid rgba(248,113,113,0.3)",
-                              borderRadius: 10,
-                              color: "#f87171",
-                              fontFamily: theme.font.mono,
-                              fontSize: 12,
-                              fontWeight: 700,
-                              cursor: "pointer",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              gap: 6,
-                            }}>
-                            🗑 {group.hasOpen ? "" : "Delete History"}
-                          </button>
+                          
                         </div>
 
                         
@@ -4273,7 +4207,7 @@ ${theme.kiCss}
                 type="date"
                 className="ki"
                 value={expenseDate}
-                max={new Date().toISOString().split('T')[0]}
+                max={todayLocal()}
                 onChange={e => {
                   setExpenseDate(e.target.value);
                   // Ensure end date is never before start date
@@ -4297,7 +4231,7 @@ ${theme.kiCss}
                 className="ki"
                 value={expenseEndDate}
                 min={expenseDate}
-                max={new Date().toISOString().split('T')[0]}
+                max={todayLocal()}
                 onChange={e => { setExpenseEndDate(e.target.value); setExpDatePreset("custom"); setExpError(""); }}
                 style={{ width: "100%", boxSizing: "border-box" }}
               />
@@ -4475,244 +4409,7 @@ ${theme.kiCss}
         </div>
       )}
 
-                  {/* ══ DELETE CREDIT MODAL ══ */}
-      {deleteGroup && (() => {
-        const openSales   = deleteGroup.sales.filter(s => s.status === "pending" || s.status === "partial");
-        const targetSales = deleteMode === "all" ? deleteGroup.sales : openSales;
-
-        const totalAmount      = targetSales.reduce((s, x) => s + x.amount, 0);
-        const totalCollected   = targetSales.reduce((s, x) => s + x.amount_paid, 0);
-        const totalOutstanding = targetSales.reduce(
-          (s, x) => s + owedByCustomer(x, creditReturns[x.id] || []),
-          0
-        );
-        const paidCount        = targetSales.filter(s => s.status === "paid").length;
-        const returnedCount    = targetSales.filter(s => s.status === "returned").length;
-
-        const nothingToDelete = targetSales.length === 0;
-
-        return (
-          <div
-            style={{ position: "fixed", inset: 0, background: theme.bg.overlay, zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center", padding: "0 16px" }}
-            onClick={e => { if (e.target === e.currentTarget && !deleteProcessing) resetDeleteModal(); }}>
-            <div style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 20, padding: "24px 20px 28px", width: "100%", maxWidth: 460, display: "flex", flexDirection: "column", gap: 16, animation: "slideUp 0.22s ease", maxHeight: "90vh", overflowY: "auto" }}>
-
-              {/* Header */}
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <div>
-                  <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 17, color: "#f87171" }}>
-                    🗑 Delete Credit History
-                  </div>
-                  <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 2 }}>
-                    {deleteGroup.customer_name} · {deleteGroup.sales.length} total sale{deleteGroup.sales.length !== 1 ? "s" : ""}
-                  </div>
-                </div>
-                <button onClick={resetDeleteModal} disabled={deleteProcessing}
-                  style={{ background: "transparent", border: "none", color: theme.text.muted, fontSize: 20, cursor: "pointer", padding: "4px 8px", opacity: deleteProcessing ? 0.4 : 1 }}>
-                  ✕
-                </button>
-              </div>
-
-              {/* Mode toggle */}
-              <div>
-                <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.secondary, textTransform: "uppercase", letterSpacing: "0.07em", marginBottom: 6 }}>
-                  What to delete
-                </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                  <button
-                    type="button"
-                    onClick={() => setDeleteMode("unpaid")}
-                    disabled={openSales.length === 0}
-                    style={{
-                      padding: "10px 8px",
-                      border: `1px solid ${deleteMode === "unpaid" ? "rgba(248,113,113,0.6)" : theme.border.default}`,
-                      borderRadius: 10,
-                      background: deleteMode === "unpaid" ? "rgba(248,113,113,0.12)" : "transparent",
-                      color: deleteMode === "unpaid" ? "#f87171" : theme.text.muted,
-                      fontFamily: theme.font.mono,
-                      fontSize: 11,
-                      fontWeight: 700,
-                      cursor: openSales.length === 0 ? "not-allowed" : "pointer",
-                      opacity: openSales.length === 0 ? 0.4 : 1,
-                      display: "flex", flexDirection: "column", alignItems: "center", gap: 3,
-                    }}>
-                    <span>Unpaid only</span>
-                    <span style={{ fontSize: 9, fontWeight: 500, opacity: 0.8 }}>{openSales.length} sale{openSales.length !== 1 ? "s" : ""}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeleteMode("all")}
-                    style={{
-                      padding: "10px 8px",
-                      border: `1px solid ${deleteMode === "all" ? "rgba(248,113,113,0.6)" : theme.border.default}`,
-                      borderRadius: 10,
-                      background: deleteMode === "all" ? "rgba(248,113,113,0.12)" : "transparent",
-                      color: deleteMode === "all" ? "#f87171" : theme.text.muted,
-                      fontFamily: theme.font.mono,
-                      fontSize: 11,
-                      fontWeight: 700,
-                      cursor: "pointer",
-                      display: "flex", flexDirection: "column", alignItems: "center", gap: 3,
-                    }}>
-                    <span>Everything</span>
-                    <span style={{ fontSize: 9, fontWeight: 500, opacity: 0.8 }}>{deleteGroup.sales.length} sale{deleteGroup.sales.length !== 1 ? "s" : ""}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Summary strips */}
-              {!nothingToDelete && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", padding: "9px 13px", background: "rgba(255,255,255,0.03)", border: `1px solid ${theme.border.default}`, borderRadius: 10 }}>
-                    <span style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.06em" }}>Sales to delete</span>
-                    <span style={{ fontFamily: theme.font.mono, fontWeight: 700, color: theme.text.primary }}>{targetSales.length}</span>
-                  </div>
-                  <div style={{ display: "flex", justifyContent: "space-between", padding: "9px 13px", background: "rgba(255,255,255,0.03)", border: `1px solid ${theme.border.default}`, borderRadius: 10 }}>
-                    <span style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.06em" }}>Total value</span>
-                    <span style={{ fontFamily: theme.font.mono, fontWeight: 700, color: theme.text.primary }}>{fmt(totalAmount)}</span>
-                  </div>
-                  {totalCollected > 0 && (
-                    <div style={{ display: "flex", justifyContent: "space-between", padding: "9px 13px", background: "rgba(251,191,36,0.06)", border: "1px solid rgba(251,191,36,0.25)", borderRadius: 10 }}>
-                      <span style={{ fontSize: 10, fontFamily: theme.font.mono, color: "#fbbf24", textTransform: "uppercase", letterSpacing: "0.06em" }}>⚠ Collected (will be lost)</span>
-                      <span style={{ fontFamily: theme.font.mono, fontWeight: 700, color: "#fbbf24" }}>{fmt(totalCollected)}</span>
-                    </div>
-                  )}
-
-                    {totalOutstanding > 0 && (
-                      <div style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        padding: "9px 13px",
-                        background: "rgba(248,113,113,0.06)",
-                        border: "1px solid rgba(248,113,113,0.25)",
-                        borderRadius: 10,
-                      }}>
-                        <span style={{
-                          fontSize: 10,
-                          fontFamily: theme.font.mono,
-                          color: "#f87171",
-                          textTransform: "uppercase",
-                          letterSpacing: "0.06em",
-                        }}>
-                          ⚠ Still unpaid (write-off)
-                        </span>
-                        <span style={{
-                          fontFamily: theme.font.mono,
-                          fontWeight: 700,
-                          color: "#f87171",
-                        }}>
-                          {fmt(totalOutstanding)}
-                        </span>
-                      </div>
-                    )}
-                  {deleteMode === "all" && (paidCount > 0 || returnedCount > 0) && (
-                    <div style={{ display: "flex", justifyContent: "space-between", padding: "9px 13px", background: "rgba(248,113,113,0.06)", border: "1px solid rgba(248,113,113,0.25)", borderRadius: 10 }}>
-                      <span style={{ fontSize: 10, fontFamily: theme.font.mono, color: "#f87171", textTransform: "uppercase", letterSpacing: "0.06em" }}>Paid / returned rows</span>
-                      <span style={{ fontFamily: theme.font.mono, fontWeight: 700, color: "#f87171" }}>
-                        {paidCount + returnedCount}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Sale list */}
-              {!nothingToDelete && (
-                <div style={{ display: "flex", flexDirection: "column", background: "rgba(255,255,255,0.02)", border: `1px solid ${theme.border.default}`, borderRadius: 10, overflow: "hidden", maxHeight: 200, overflowY: "auto" }}>
-                  {targetSales.map((s, idx) => {
-                    const isOpen = s.status === "pending" || s.status === "partial";
-                    return (
-                      <div key={s.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 12px", borderBottom: idx < targetSales.length - 1 ? `1px solid ${theme.border.default}` : "none" }}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.secondary, display: "flex", alignItems: "center", gap: 6 }}>
-                            CR-{s.id.slice(0, 8).toUpperCase()}
-                            <span style={{
-                              fontSize: 8,
-                              fontFamily: theme.font.mono,
-                              fontWeight: 700,
-                              textTransform: "uppercase",
-                              padding: "1px 5px",
-                              borderRadius: 4,
-                              color: isOpen ? "#f87171" : s.status === "paid" ? "#34d399" : "#6b7280",
-                              background: isOpen ? "rgba(248,113,113,0.12)" : s.status === "paid" ? "rgba(52,211,153,0.12)" : "rgba(107,114,128,0.12)",
-                            }}>
-                              {s.status}
-                            </span>
-                          </div>
-                          <div style={{ fontSize: 9, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 1 }}>
-                            {new Date(s.created_at).toLocaleDateString("en-KE", { day: "numeric", month: "short", year: "numeric" })} · {s.items.length} item{s.items.length !== 1 ? "s" : ""}
-                          </div>
-                        </div>
-                        <div style={{ textAlign: "right", flexShrink: 0, marginLeft: 8 }}>
-                          <div style={{ fontFamily: theme.font.mono, fontWeight: 700, fontSize: 12, color: isOpen ? "#f87171" : "#34d399" }}>
-                            {fmt(isOpen ? s.amount - s.amount_paid : s.amount)}
-                          </div>
-                          {s.amount_paid > 0 && isOpen && (
-                            <div style={{ fontSize: 9, fontFamily: theme.font.mono, color: "#fbbf24" }}>
-                              {fmt(s.amount_paid)} paid
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Warning */}
-              {!nothingToDelete && (
-                <div style={{
-                  background: deleteMode === "all" ? "rgba(248,113,113,0.09)" : "rgba(248,113,113,0.06)",
-                  border: `1px solid ${deleteMode === "all" ? "rgba(248,113,113,0.4)" : "rgba(248,113,113,0.25)"}`,
-                  borderRadius: 8,
-                  padding: "10px 12px",
-                  fontSize: 11,
-                  fontFamily: theme.font.mono,
-                  color: theme.accent.red,
-                  lineHeight: 1.55,
-                }}>
-                  {deleteMode === "all"
-                    ? <>⚠ <strong>Everything is deleted</strong> — paid sales, payment history, returns, and the linked revenue transactions will all be permanently removed. This <strong>cannot be undone.</strong> Stock is <strong>NOT</strong> restored.</>
-                    : <>⚠ Only <strong>unpaid</strong> sales are deleted, along with any partial payments already collected against them. This <strong>cannot be undone.</strong> Stock is <strong>NOT</strong> restored.</>}
-                </div>
-              )}
-
-              {nothingToDelete && (
-                <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, background: "rgba(255,255,255,0.02)", border: `1px solid ${theme.border.default}`, borderRadius: 8, padding: "12px" }}>
-                  Nothing to delete in this mode.
-                </div>
-              )}
-
-              {deleteError && (
-                <div style={{ color: theme.accent.red, fontSize: 11, fontFamily: theme.font.mono, background: "rgba(248,113,113,0.08)", border: "1px solid rgba(248,113,113,0.2)", borderRadius: 8, padding: "8px 12px" }}>
-                  ⚠ {deleteError}
-                </div>
-              )}
-
-              {!nothingToDelete && (!deleteAgent ? (
-                <div>
-                  <label style={{ color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono, textTransform: "uppercase", letterSpacing: "0.07em", display: "block", marginBottom: 8 }}>
-                    Confirm your identity
-                  </label>
-                  <AgentList onSelect={sa => { setDeleteAgent(sa); setDeletePin(""); setDeletePinError(""); }} />
-                </div>
-              ) : (
-                <div>
-                  <SelectedAgentRow agent={deleteAgent} onClear={() => { setDeleteAgent(null); setDeletePin(""); setDeletePinError(""); }} />
-                  <PinKeypad
-                    selectedAgent={deleteAgent}
-                    pin={deletePin} setPin={setDeletePin}
-                    pinError={deletePinError} setPinError={setDeletePinError}
-                    pinShake={deletePinShake} setPinShake={setDeletePinShake}
-                    processing={deleteProcessing}
-                    onVerify={handleDeleteUnpaid}
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-        );
-      })()}
+  
 
       {/* ══ RECORD PAYMENT MODAL ══ */}
       {(payTarget || payGroupSales) && (() => {
