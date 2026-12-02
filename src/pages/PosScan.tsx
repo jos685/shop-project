@@ -3012,11 +3012,7 @@ useEffect(() => {
       setError("Choose a payment method before completing the sale.");
       return;
     }
-    const noShop = cart.find(i => i.kind === "unlisted" && !i.sourceShop?.trim());
-    if (noShop) {
-      setError(`"${cartItemName(noShop)}" has no source shop. Remove it with ✕ and add it again.`);
-      return;
-    }
+   
     if (submittingRef.current) return;
     submittingRef.current = true;
     const outsourcedRef = crypto.randomUUID();

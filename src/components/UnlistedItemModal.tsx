@@ -112,18 +112,19 @@ useEffect(() => {
   const trimmed = name.trim();
   if (trimmed.length < 2) return setError("Enter a product name (at least 2 characters).");
 
-  const shopTrim = sourceShop.trim();
-  if (shopTrim.length < 2) return setError("Enter the shop you took this item from.");
+  const shopTrim = sourceShop.trim(); // may be ""
 
   const quantity = parseInt(qty, 10) || 0;
   if (quantity < 1) return setError("Enter a quantity of at least 1.");
 
   const sellPrice = Number(price) || 0;
 
-  const buyPriceNum = Number(buyPrice);
-  if (!buyPrice.trim() || isNaN(buyPriceNum) || buyPriceNum <= 0) {
-    return setError("Enter the buying price (what you pay the shop per unit).");
-  }
+  const buyPriceRaw = buyPrice.trim();
+const buyPriceNum: number | null =
+  buyPriceRaw === "" ? null : Number(buyPriceRaw);
+if (buyPriceNum !== null && (isNaN(buyPriceNum) || buyPriceNum <= 0)) {
+  return setError("Buying price must be a number greater than 0 (or leave it blank).");
+}
 
   // ── THE GUARD ──────────────────────────────────────────────────
   // Buy price entered but no sell price → almost always a
@@ -424,7 +425,7 @@ useEffect(() => {
 
         <div>
   <label style={{ color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono, textTransform: "uppercase", letterSpacing: "0.07em", display: "block", marginBottom: 6 }}>
-    Shop you took it from <span style={{ color: theme.accent.red }}>*</span>
+    Shop you took it from <span style={{ color: theme.text.muted, fontSize: 9 }}>(optional)</span>
   </label>
   <input className="ki" list="unlisted-source-shops" value={sourceShop}
     onChange={e => { setSourceShop(e.target.value.slice(0, 80)); setError(""); }}
@@ -433,39 +434,22 @@ useEffect(() => {
     {sourceShops.map(s => <option key={s} value={s} />)}
   </datalist>
   <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 4 }}>
-    This item will be tracked under Outsourced so you can pay this shop.
+    {sourceShop.trim()
+    ? "Tracked under Outsourced so you can pay this shop."
+    : "Leave blank if you bought it yourself — no shop payable will be created."}
   </div>
 </div>
 
         {/* Buying + Selling price */}
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-          <div>
+
+           <div>
             <label style={{
               color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono,
               textTransform: "uppercase", letterSpacing: "0.07em",
               display: "block", marginBottom: 6,
             }}>
-              Buying Price (KSh) <span style={{ color: theme.accent.red }}>*</span>
-            </label>
-            <input
-              className="ki"
-              type="text"
-              inputMode="numeric"
-              value={buyPrice}
-              onChange={e => { setBuyPrice(e.target.value.replace(/[^0-9.]/g, "")); setError(""); }}
-              placeholder="cost per unit"
-              style={{
-                // visually de-emphasised — sell price is the field that matters
-                borderColor: buyPrice && !price ? "rgba(251,191,36,0.6)" : undefined,
-              }}
-            />
-          </div>
-          <div>
-            <label style={{
-              color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono,
-              textTransform: "uppercase", letterSpacing: "0.07em",
-              display: "block", marginBottom: 6,
-            }}>
+              <span style={{ opacity: 0.7 }}>↑</span>
               Sell Price (KSh) <span style={{ color: theme.accent.red }}>*</span>
             </label>
             <input
@@ -474,12 +458,39 @@ useEffect(() => {
               inputMode="numeric"
               value={price}
               onChange={e => { setPrice(e.target.value.replace(/[^0-9.]/g, "")); setError(""); }}
-              placeholder="0"
+              placeholder="what customer pays"
               style={{
-                borderColor: buyPrice && !price ? "rgba(251,191,36,0.6)" : undefined,
+                borderColor: "rgba(52,211,153,0.35)", // green = revenue
+                background: "rgba(52,211,153,0.04)",
               }}
             />
           </div>
+
+          <div>
+            <label style={{
+              color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono,
+              textTransform: "uppercase", letterSpacing: "0.07em",
+              display: "block", marginBottom: 6,
+            }}>
+              <span style={{ opacity: 0.7 }}>↓</span>
+              Buying Price (KSh) <span style={{ color: theme.text.muted.red, fontSize:9 }}>(optional)</span>
+            </label>
+            <input
+              className="ki"
+              type="text"
+              inputMode="numeric"
+              value={buyPrice}
+              onChange={e => { setBuyPrice(e.target.value.replace(/[^0-9.]/g, "")); setError(""); }}
+              placeholder="what you paid for"
+              style={{
+                // visually de-emphasised — sell price is the field that matters
+                borderColor: "rgba(255,191,36,0.35)",
+                background: "rgba(251,191,36,0.04)",
+                
+              }}
+            />
+          </div>
+         
         </div>
 
         {/* Hint when buy price is filled but sell price is empty — pre-empts the submit error */}
@@ -566,7 +577,7 @@ useEffect(() => {
           </button>
           {(() => {
             const qtyNum = parseInt(qty, 10) || 0;
-            const canSubmit = name.trim().length >= 2 && sourceShop.trim().length >= 2 && qtyNum > 0 && Number(price) > 0 && Number(buyPrice) > 0;
+            const canSubmit = name.trim().length >= 2 && qtyNum > 0 && Number(price) > 0;
             return (
               <button className="abtn" onClick={submit} disabled={saving || !canSubmit}
                 style={{
