@@ -458,7 +458,7 @@ if (buyPriceNum !== null && (isNaN(buyPriceNum) || buyPriceNum <= 0)) {
               inputMode="numeric"
               value={price}
               onChange={e => { setPrice(e.target.value.replace(/[^0-9.]/g, "")); setError(""); }}
-              placeholder="what customer pays"
+              placeholder="customer pays"
               style={{
                 borderColor: "rgba(52,211,153,0.35)", // green = revenue
                 background: "rgba(52,211,153,0.04)",
