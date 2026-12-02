@@ -148,7 +148,7 @@ export default function PosOutsourced({
     if (modal !== "pay" || !shop) return;
     setAvailCash(null); setAvailMpesa(null);
     const today = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Nairobi" });
-    supabase.rpc("get_shop_balance_as_of", { p_shop_id: shop.id, p_start_date: "2000-01-01", p_end_date: today })
+        supabase.rpc("get_shop_balance_as_of", { p_shop_id: shop.id, p_start_date: today, p_end_date: today })
       .then(({ data }) => {
         const row = Array.isArray(data) ? data[0] : data;
         setAvailCash(Number(row?.cash_available ?? 0));
@@ -368,7 +368,7 @@ export default function PosOutsourced({
   const fundingBlock = (value: Funding, setValue: (v: Funding) => void, label: string, setLabel: (v: string) => void) => (
     <div>
       <label style={lbl}>Where did the money come from?</label>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
         {([["shop", "🏪", "Shop till"], ["outside", "👤", "Outside funds"]] as const).map(([k, icon, text]) => {
           const active = value === k;
           return (
@@ -586,10 +586,16 @@ export default function PosOutsourced({
                           ✏️ Edit Cost
                         </button>
                         {c.owed > 0 && (
-                          <button onClick={e => { e.stopPropagation(); openPay({ kind: "item", item: it }); }}
-                            style={{ flex: 1, padding: "9px 10px", background: "rgba(52,211,153,0.1)", border: "1px solid rgba(52,211,153,0.35)", borderRadius: 9, color: "#34d399", fontFamily: mono, fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
-                            💰 Pay Shop
-                          </button>
+                       
+                      <button onClick={e => { e.stopPropagation(); openPay({ kind: "item", item: it }); }}
+                        style={{ 
+                          flex: 1, padding: "9px 10px", background: "rgba(52,211,153,0.1)", 
+                          border: "1px solid rgba(52,211,153,0.35)", borderRadius: 9, color: "#34d399", 
+                          fontFamily: mono, fontSize: 11, fontWeight: 700, cursor: "pointer",
+                          whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis"
+                        }}>
+                        💰 Pay {it.source_shop_name}
+                      </button>
                         )}
                       </div>
 
@@ -694,10 +700,16 @@ export default function PosOutsourced({
                 </div>
               )}
 
-              <button type="button" onClick={() => { setPCash(String(Math.round(payOwed))); setPMpesa(""); setError(""); }}
-                style={{ padding: "8px 12px", background: "rgba(52,211,153,0.08)", border: "1px solid rgba(52,211,153,0.3)", borderRadius: 9, color: "#34d399", fontFamily: mono, fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
-                Fill full balance in cash ({fmt(payOwed)})
-              </button>
+              {pFunding === "shop" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {([["💵 Cash available", availCash], ["📱 M-Pesa available", availMpesa]] as const).map(([l, v]) => (
+                    <div key={l} style={{ display: "flex", justifyContent: "space-between", padding: "8px 12px", background: "rgba(255,255,255,0.03)", border: `1px solid ${theme.border.default}`, borderRadius: 9, fontFamily: mono, fontSize: 11 }}>
+                      <span style={{ color: theme.text.muted }}>{l}</span>
+                      <strong style={{ color: "#34d399" }}>{v === null ? "…" : fmt(Math.max(0, v))}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
               <div>
                 <label style={{ ...lbl, color: "#34d399" }}>💵 Cash</label>
                 <input className="ki" type="text" inputMode="numeric" value={pCash} onChange={e => { setPCash(sanitizeAmount(e.target.value)); setError(""); }} placeholder="0" />
@@ -721,16 +733,6 @@ export default function PosOutsourced({
 
               {fundingBlock(pFunding, setPFunding, pFundLabel, setPFundLabel)}
 
-              {pFunding === "shop" && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {([["💵 Cash available", availCash], ["📱 M-Pesa available", availMpesa]] as const).map(([l, v]) => (
-                    <div key={l} style={{ display: "flex", justifyContent: "space-between", padding: "8px 12px", background: "rgba(255,255,255,0.03)", border: `1px solid ${theme.border.default}`, borderRadius: 9, fontFamily: mono, fontSize: 11 }}>
-                      <span style={{ color: theme.text.muted }}>{l}</span>
-                      <strong style={{ color: "#34d399" }}>{v === null ? "…" : fmt(Math.max(0, v))}</strong>
-                    </div>
-                  ))}
-                </div>
-              )}
 
 
               {error && errBox(error)}
