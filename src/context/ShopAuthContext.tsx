@@ -3,7 +3,7 @@ import { supabase } from "../lib/supabase";
 import type { ShopSession } from "../lib/supabase";
 import type { ReactNode } from "react";
 import { cachePosOfflineAuth, verifyPosOfflineCredentialsDetailed } from "../lib/offlineAuth";
-import { verifyPosPin, clearPosPin } from "../lib/posPinAuth";
+import { verifyPosPin } from "../lib/posPinAuth";
 
 interface ShopAuthContextType {
   shop: ShopSession | null;
@@ -50,39 +50,28 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
   // In src/context/ShopAuthContext.tsx
 
   const signInWithPin = async (pin: string): Promise<string | null> => {
-    const validData = await verifyPosPin(pin);
-    if (!validData) return "Incorrect passcode.";
+  const result = await verifyPosPin(pin);
 
-    try {
-      const { error } = await supabase.auth.setSession({
-        access_token: validData.accessToken,
-        refresh_token: validData.refreshToken,
-      });
-      if (error) throw error;
+  if (!result.ok) {
+    if (result.reason === "wrong_pin") return `Incorrect passcode. ${result.attemptsLeft} attempts left.`;
+    if (result.reason === "revoked") return "PIN no longer valid. Please sign in with password.";
+    return "Can't reach the server. Check your connection and try again.";
+  }
 
-      // 👇 Use the shop object saved inside the PIN
-      if (validData.shop) {
-        setShop(validData.shop);
-        // Re-save the session key so page refreshes work smoothly
-        localStorage.setItem(SESSION_KEY, JSON.stringify(validData.shop));
-        setHasAuthSession(true);
-        setIsOfflineMode(false);
-      } else {
-        // Fallback just in case
-        const storedSession = localStorage.getItem(SESSION_KEY);
-        if (storedSession) {
-          setShop(JSON.parse(storedSession));
-          setHasAuthSession(true);
-          setIsOfflineMode(false);
-        }
-      }
-      return null;
-    } catch (err) {
-      console.error("POS PIN login failed:", err);
-      clearPosPin();
-      return "Session expired. Please sign in with password.";
-    }
-  };
+  const { error } = await supabase.auth.setSession({
+    access_token: result.accessToken,
+    refresh_token: result.refreshToken,
+  });
+  if (error) return "Sign in failed. Please try again.";
+
+  const shopSession = { ...result.shop, authProvisioned: true };
+  localStorage.setItem(SESSION_KEY, JSON.stringify(shopSession));
+  setShop(shopSession);
+  setHasAuthSession(true);
+  setIsOfflineMode(false);
+  pingLastSeen(shopSession.id);
+  return null;
+};
 
   // Keep sessionTokenRef + hasAuthSession in sync with Supabase auth state.
   // Also write authProvisioned=true into localStorage whenever a real session appears,

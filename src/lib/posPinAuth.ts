@@ -1,52 +1,77 @@
 // src/lib/posPinAuth.ts
-
-async function hashPin(pin: string, salt: string): Promise<string> {
-  const encoder = new TextEncoder();
-  const data = encoder.encode(pin + salt);
-  const hashBuffer = await crypto.subtle.digest("SHA-256", data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map(b => b.toString(16).padStart(2, "0")).join("");
-}
+import { supabase } from "./supabase";
+import type { ShopSession } from "./supabase";
 
 const STORAGE_KEY = "qashup_pos_device_pin";
 
-// 👇 Changed to accept the full shop object
-export async function setupPosPin(shop: any, pin: string, accessToken: string, refreshToken: string) {
-  const salt = crypto.randomUUID();
-  const hash = await hashPin(pin, salt);
-  
-  // Save the shop object directly inside the PIN data
-  const pinData = { shopId: shop.id, shopName: shop.name, hash, salt, accessToken, refreshToken, shop };
-  
-  console.log("🔐 POS PIN SAVED:", pinData);
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(pinData));
+interface PosPinDevice {
+  shopId: string;
+  shopName: string;
+  shop: ShopSession;
+  deviceId: string;
+  deviceSecret: string;
 }
 
-export async function verifyPosPin(pin: string): Promise<{ shopId: string, shopName: string, accessToken: string, refreshToken: string, shop: any } | null> {
-  const stored = localStorage.getItem(STORAGE_KEY);
-  if (!stored) return null;
+export type PosPinResult =
+  | { ok: true; shop: ShopSession; accessToken: string; refreshToken: string }
+  | { ok: false; reason: "wrong_pin"; attemptsLeft: number }
+  | { ok: false; reason: "revoked" | "unavailable" };
 
+export function getPosPinData(): PosPinDevice | null {
   try {
-    const { shopId, shopName, hash, salt, accessToken, refreshToken, shop } = JSON.parse(stored);
-    const inputHash = await hashPin(pin, salt);
-
-    if (inputHash === hash) {
-      return { shopId, shopName, accessToken, refreshToken, shop };
-    }
-  } catch {}
-  return null;
+    const data = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null");
+    // Records from the old token-based version are ignored
+    return data?.deviceId && data?.deviceSecret ? data : null;
+  } catch {
+    return null;
+  }
 }
 
-export function hasPosPin(): boolean {
-  return !!localStorage.getItem(STORAGE_KEY);
+const callPinAuth = (body: Record<string, string>) => supabase.functions.invoke("pin-auth", { body });
+
+export async function setupPosPin(shop: ShopSession, pin: string) {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (session?.user.id !== shop.id) throw new Error("No active shop session");
+
+  const { data, error } = await callPinAuth({ action: "register", pin });
+  if (error || !data?.deviceId) throw new Error("Could not register PIN");
+
+  clearPosPin(); // retire any previous PIN on this browser
+  const device: PosPinDevice = { shopId: shop.id, shopName: shop.name, shop, deviceId: data.deviceId, deviceSecret: data.deviceSecret };
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(device));
+}
+
+export async function verifyPosPin(pin: string): Promise<PosPinResult> {
+  const device = getPosPinData();
+  if (!device) {
+    localStorage.removeItem(STORAGE_KEY);
+    return { ok: false, reason: "revoked" };
+  }
+
+  const { data, error } = await callPinAuth({
+    action: "login", pin, deviceId: device.deviceId, deviceSecret: device.deviceSecret,
+  });
+
+  if (error || !data) return { ok: false, reason: "unavailable" };
+  if (data.error === "wrong_pin") return { ok: false, reason: "wrong_pin", attemptsLeft: data.attemptsLeft };
+  if (data.error === "revoked") {
+    localStorage.removeItem(STORAGE_KEY);
+    return { ok: false, reason: "revoked" };
+  }
+  if (!data.accessToken) return { ok: false, reason: "unavailable" };
+
+  return { ok: true, shop: device.shop, accessToken: data.accessToken, refreshToken: data.refreshToken };
+}
+
+export function hasPosPin(shopId?: string): boolean {
+  const device = getPosPinData();
+  return !!device && (!shopId || device.shopId === shopId);
 }
 
 export function clearPosPin() {
+  const device = getPosPinData();
   localStorage.removeItem(STORAGE_KEY);
-}
-
-export function getPosPinData() {
-  const stored = localStorage.getItem(STORAGE_KEY);
-  if (!stored) return null;
-  try { return JSON.parse(stored); } catch { return null; }
+  if (device) {
+    callPinAuth({ action: "remove", deviceId: device.deviceId, deviceSecret: device.deviceSecret }).catch(() => {});
+  }
 }

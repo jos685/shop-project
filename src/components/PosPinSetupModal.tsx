@@ -1,7 +1,6 @@
 import { useState, useEffect } from "react";
 import { setupPosPin } from "../lib/posPinAuth";
 import { useTheme } from "../context/ThemeContext";
-import { supabase } from "../lib/supabase";
 import { useShopAuth } from "../context/ShopAuthContext";
 
 
@@ -60,16 +59,17 @@ export default function PosPinSetupModal({
       }
       
       setLoading(true);
-      const { data: { session } } = await supabase.auth.getSession();
-      
-      if (session && shop) {
-        // 👇 Pass the full shop object
-        await setupPosPin(shop, pin, session.access_token, session.refresh_token);
-      }
-      
-      setLoading(false);
-      if (onSuccess) onSuccess();
-      onClose();
+        try {
+          if (!shop) throw new Error("No shop");
+          await setupPosPin(shop, pin);
+          onSuccess?.();
+          onClose();
+        } catch {
+          setErrorMessage("Couldn't save PIN. Sign in with password while online, then retry.");
+          setPin(""); setFirstPin(""); setStep(1);
+        } finally {
+          setLoading(false);
+        }
     }
   };
 
