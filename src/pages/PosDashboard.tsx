@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useRef } from "react";
+import { useQuery, keepPreviousData } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { useShopAuth } from "../context/ShopAuthContext";
 import { useTheme } from "../context/ThemeContext";
@@ -95,6 +96,179 @@ function HourlyChart({ data, theme }: { data: HourData[]; theme: any }) {
   );
 }
 
+// tanstack implementation to reduce susttem slowness
+
+const emptyCore = {
+  todayCount: 0, todayRev: 0, cashRev: 0, mpesaRev: 0, returnsAmt: 0,
+  hourlyData: [] as HourData[], stockCount: 0, lowCount: 0,
+  stockRows: [] as StockRow[], pendingReqs: 0,
+  recentRaw: [] as any[], returnsMap: {} as Record<string, { qty: number; total: number }>,
+};
+
+const byLowest = (a: any, b: any) =>
+  (a.remaining / Math.max(a.allocated, 1)) - (b.remaining / Math.max(b.allocated, 1));
+
+async function fetchCore(shopId: string) {
+  // Offline: read the stock cache only
+  if (!navigator.onLine) {
+    try {
+      const raw = localStorage.getItem(`pos_cache_${shopId}`);
+      if (raw) {
+        const { products } = JSON.parse(raw);
+        if (products?.length) {
+          return {
+            ...emptyCore,
+            stockCount: products.length,
+            lowCount: products.filter((a: any) => a.allocated > 0 && a.remaining / a.allocated < 0.2).length,
+            stockRows: [...products].sort(byLowest).slice(0, 7)
+              .map((a: any) => ({ name: a.product?.name || "—", remaining: a.remaining, allocated: a.allocated })),
+          };
+        }
+      }
+    } catch {}
+    return emptyCore;
+  }
+
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const tomorrow = new Date(today); tomorrow.setDate(tomorrow.getDate() + 1);
+  const range = { p_shop_id: shopId, p_start: today.toISOString(), p_end: tomorrow.toISOString() };
+
+  const [txRes, allocRes, reqRes, expRes, cpRes] = await Promise.all([
+    supabase.rpc("get_shop_transactions", { ...range, p_limit: 1000, p_offset: 0 }),
+    supabase.from("shop_allocations")
+      .select("remaining, allocated, product:products(name)").eq("shop_id", shopId),
+    supabase.from("shop_requests")
+      .select("id", { count: "exact", head: true }).eq("shop_id", shopId).eq("status", "pending"),
+    supabase.rpc("get_shop_expenses_range", range),
+    supabase.rpc("get_shop_credit_payments_range", range),
+  ]);
+
+  if (txRes.error)  console.error("Dashboard tx error:",  txRes.error.message);
+  if (expRes.error) console.error("Dashboard exp error:", expRes.error.message);
+  if (cpRes.error)  console.error("Dashboard cp error:",  cpRes.error.message);
+
+  const txData: any[] = txRes.data || [];
+  const allocs: any[] = allocRes.data || [];
+  const todayCPs: any[] = cpRes.data || [];   // already filtered to today by the DB
+  const todayExps: any[] = expRes.data || []; // already filtered to today by the DB
+
+  const sum = (arr: any[], f: (x: any) => number) => arr.reduce((s, x) => s + f(x), 0);
+  const cpCash  = sum(todayCPs, c => c.payment_method === "cash"  ? Number(c.amount) : 0);
+  const cpMpesa = sum(todayCPs, c => c.payment_method === "mpesa" ? Number(c.amount) : 0);
+  const cpTotal = sum(todayCPs, c => Number(c.amount));
+  const expTotal    = sum(todayExps, e => Number(e.amount) || 0);
+  const cashExp  = sum(todayExps, e => e.cash_amount  ?? (e.payment_method === "cash"  ? Number(e.amount) : 0));
+  const mpesaExp = sum(todayExps, e => e.mpesa_amount ?? (e.payment_method === "mpesa" ? Number(e.amount) : 0));
+
+  const totalRev   = sum(txData, t => t.amount);
+  const cashTotal  = sum(txData, t => t.cash_amount  ?? (t.payment_method === "cash"  ? t.amount : 0));
+  const mpesaTotal = sum(txData, t => t.mpesa_amount ?? (t.payment_method === "mpesa" ? t.amount : 0));
+
+  // Returns: one request, reused for totals AND badges
+  const txIds = txData.map(t => t.id);
+  const { data: retData } = txIds.length
+    ? await supabase.rpc("get_transaction_returns", { p_transaction_ids: txIds })
+    : { data: [] as any[] };
+
+  let returnsTotal = 0, cashReturns = 0, mpesaReturns = 0;
+  const returnsMap: Record<string, { qty: number; total: number }> = {};
+  for (const r of (retData ?? []) as any[]) {
+    const orig = txData.find(t => t.id === r.original_transaction_id);
+    const eff = orig ? Math.min(r.amount_refunded, orig.amount) : 0;
+    returnsTotal += eff;
+    if (orig && eff > 0) {
+      if (orig.payment_method === "cash") cashReturns += eff;
+      else if (orig.payment_method === "mpesa") mpesaReturns += eff;
+      else if (orig.payment_method === "split" && orig.amount > 0) {
+        cashReturns  += eff * (orig.cash_amount  ?? 0) / orig.amount;
+        mpesaReturns += eff * (orig.mpesa_amount ?? 0) / orig.amount;
+      }
+    }
+    (returnsMap[r.original_transaction_id] ??= { qty: 0, total: 0 });
+    returnsMap[r.original_transaction_id].qty   += r.quantity_returned ?? 0;
+    returnsMap[r.original_transaction_id].total += r.amount_refunded   ?? 0;
+  }
+
+  return {
+    todayCount: txData.length,
+    returnsAmt: returnsTotal,
+    todayRev:  Math.max(0, totalRev   + cpTotal - returnsTotal  - expTotal),
+    cashRev:   Math.max(0, cashTotal  + cpCash  - cashReturns   - cashExp),
+    mpesaRev:  Math.max(0, mpesaTotal + cpMpesa - mpesaReturns  - mpesaExp),
+    hourlyData: HOURS.map(h => {
+      const hTxs = txData.filter(t => new Date(t.created_at).getHours() === h);
+      return { hour: h, label: hourLabel(h), count: hTxs.length, revenue: sum(hTxs, t => t.amount) };
+    }),
+    stockCount: allocs.length,
+    lowCount: allocs.filter(a => a.allocated > 0 && a.remaining / a.allocated < 0.2).length,
+    stockRows: [...allocs].sort(byLowest).slice(0, 7)
+      .map(a => ({ name: a.product?.name || "—", remaining: a.remaining, allocated: a.allocated })),
+    pendingReqs: reqRes.count ?? 0,
+    recentRaw: txData.slice(0, 8),
+    returnsMap,
+  };
+}
+
+async function fetchRecent(recentRaw: any[], returnsMap: Record<string, { qty: number; total: number }>): Promise<RecentTx[]> {
+  if (!recentRaw.length) return [];
+  const pIds      = [...new Set(recentRaw.map(t => t.product_id).filter(Boolean))] as string[];
+  const customIds = [...new Set(recentRaw.map(t => t.custom_item_id).filter(Boolean))] as string[];
+  const creditIds = [...new Set(recentRaw
+    .filter(t => (t.status === "credit" || t.status === "credit_partial") &&
+      t.credit_sale_id && !t.product_id && !t.custom_item_id && !t.product_name)
+    .map(t => t.credit_sale_id))] as string[];
+
+  const [pd, cd, cs] = await Promise.all([
+    pIds.length ? supabase.from("products").select("id, name, image_url").in("id", pIds) : Promise.resolve({ data: [] as any[] }),
+    customIds.length ? supabase.from("shop_custom_items").select("id, name").in("id", customIds) : Promise.resolve({ data: [] as any[] }),
+    creditIds.length ? supabase.from("shop_credit_sales").select("id, items").in("id", creditIds) : Promise.resolve({ data: [] as any[] }),
+  ]);
+
+  const pm: Record<string, { name: string; image_url: string | null }> = {};
+  for (const p of (pd.data ?? []) as any[]) pm[p.id] = { name: p.name, image_url: productImageUrl(p.image_url) };
+  for (const c of (cd.data ?? []) as any[]) pm[c.id] = { name: c.name, image_url: null };
+
+  const creditNameById: Record<string, string> = {};
+  for (const row of (cs.data ?? []) as any[]) {
+    const items = Array.isArray(row.items) ? row.items : [];
+    const f = items[0];
+    const n = f?.name || f?.product_name || f?.productName || f?.item_name || f?.title || null;
+    creditNameById[row.id] = n ? (items.length > 1 ? `${n} +${items.length - 1} more` : n) : "Credit Sale";
+  }
+
+  return recentRaw.map(t => {
+    const ret = returnsMap[t.id];
+    const full = ret && ret.total >= t.amount;
+    const lookupId = t.product_id ?? t.custom_item_id ?? null;
+    const resolved = lookupId ? pm[lookupId] : undefined;
+    const name = resolved?.name ?? t.product_name ??
+      (t.credit_sale_id ? creditNameById[t.credit_sale_id] : undefined) ??
+      (t.status === "credit_partial" ? "Credit Sale (Partial Payment)"
+        : t.status === "credit" ? "Credit Sale (Unpaid)" : "—");
+    return {
+      id: t.id, amount: t.amount, product_name: name,
+      product_image_url: resolved?.image_url ?? null,
+      payment_method: t.payment_method, created_at: t.created_at, status: t.status ?? null,
+      returned: !!ret && full, partial_return: !!ret && !full,
+    };
+  });
+}
+
+// Step 5: becomes true once the element is on (or near) the screen
+function useInView() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [seen, setSeen] = useState(false);
+  useEffect(() => {
+    if (!ref.current) return;
+    const io = new IntersectionObserver(([e]) => {
+      if (e.isIntersecting) { setSeen(true); io.disconnect(); }
+    }, { rootMargin: "200px" });
+    io.observe(ref.current);
+    return () => io.disconnect();
+  }, []);
+  return { ref, seen };
+}
+
 export default function PosDashboard() {
   const { shop } = useShopAuth();
   const { theme } = useTheme();
@@ -104,275 +278,40 @@ export default function PosDashboard() {
   const isMobile         = width < 640;
   const isTwoCol         = width >= 960;
 
-  const [loading,     setLoading]     = useState(true);
-
-  const [hourlyData,  setHourlyData]  = useState<HourData[]>([]);
-  const [stockRows,   setStockRows]   = useState<StockRow[]>([]);
-  const [recentTxs,   setRecentTxs]   = useState<RecentTx[]>([]);
-
-  const [todayCount,  setTodayCount]  = useState(0);
-  const [todayRev,    setTodayRev]    = useState(0);
-  const [cashRev,     setCashRev]     = useState(0);
-  const [mpesaRev,    setMpesaRev]    = useState(0);
-  const [stockCount,  setStockCount]  = useState(0);
-  const [lowCount,    setLowCount]    = useState(0);
-  const [returnsAmt,  setReturnsAmt]  = useState(0);
-  const [pendingReqs, setPendingReqs] = useState(0);
   const [queuedCount, setQueuedCount] = useState(0);
-  const [queuedTotal, setQueuedTotal] = useState(0);
+const [queuedTotal, setQueuedTotal] = useState(0);
 
+const dayKey = new Date().toDateString();
 
-  const fetchAll = useCallback(async () => {
-    if (!shop) return;
-    if (!navigator.onLine) {
-      // Load stock from the same cache PosScan writes
-      try {
-        const raw = localStorage.getItem(`pos_cache_${shop.id}`);
-        if (raw) {
-          const { products } = JSON.parse(raw);
-          if (products?.length) {
-            const low = products.filter((a: any) => a.allocated > 0 && a.remaining / a.allocated < 0.2);
-            setStockCount(products.length);
-            setLowCount(low.length);
-            setStockRows(
-              [...products]
-                .sort((a: any, b: any) => (a.remaining / Math.max(a.allocated, 1)) - (b.remaining / Math.max(b.allocated, 1)))
-                .slice(0, 7)
-                .map((a: any) => ({ name: a.product?.name || "—", remaining: a.remaining, allocated: a.allocated }))
-            );
-          }
-        }
-      } catch {}
-      setLoading(false);
-      return;
-    }
-    const today = new Date(); today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today); tomorrow.setDate(tomorrow.getDate() + 1);
+const coreQ = useQuery({
+  queryKey: ["pos-dashboard", shop?.id, dayKey],
+  queryFn: () => fetchCore(shop!.id),
+  enabled: !!shop,
+  staleTime: 30_000,
+  gcTime: 1000 * 60 * 60,
+  networkMode: "always",
+  refetchOnMount: "always",    //fetch new data when the component mounts, even if the data is already cached
+});
 
-    const [txRes, allocRes, reqRes, expRes, cpRes] = await Promise.all([
-      supabase.rpc("get_shop_transactions", {
-        p_shop_id: shop.id,
-        p_start:   today.toISOString(),
-        p_end:     tomorrow.toISOString(),
-        p_limit:   1000,
-        p_offset:  0,
-      }),
-      supabase.from("shop_allocations")
-        .select("product_id, remaining, allocated")
-        .eq("shop_id", shop.id),
-      supabase.from("shop_requests")
-        .select("id")
-        .eq("shop_id", shop.id)
-        .eq("status", "pending"),
-      supabase.rpc("get_shop_expenses", { p_shop_id: shop.id }),
-      supabase.rpc("get_shop_credit_payments_all", { p_shop_id: shop.id }),
-    ]);
+const { ref: recentRef, seen: recentSeen } = useInView();
 
-    if (txRes.error)  console.error("Dashboard tx error:",  txRes.error.message,  txRes.error.code);
-    if (expRes.error) console.error("Dashboard exp error:", expRes.error.message, expRes.error.code);
-    if (cpRes.error)  console.error("Dashboard cp error:",  cpRes.error.message,  cpRes.error.code);
-    const txData  = txRes.data   || [];
-    const allocs  = allocRes.data || [];
+const recentQ = useQuery({
+  queryKey: ["pos-dashboard-recent", shop?.id, coreQ.dataUpdatedAt],
+  queryFn: () => fetchRecent(coreQ.data!.recentRaw, coreQ.data!.returnsMap),
+  enabled: !!coreQ.data && recentSeen,
+  staleTime: 30_000,
+  gcTime: 1000 * 60 * 60,
+  networkMode: "always",
+  placeholderData: keepPreviousData,
+});
 
-    // Today's credit payments
-    const todayCPs = (cpRes.data || []).filter((c: any) => {
-      const d = new Date(c.created_at);
-      return d >= today && d < tomorrow;
-    });
-    const cpCashTotal  = todayCPs.reduce((s: number, c: any) => s + (c.payment_method === "cash"  ? Number(c.amount) : 0), 0);
-    const cpMpesaTotal = todayCPs.reduce((s: number, c: any) => s + (c.payment_method === "mpesa" ? Number(c.amount) : 0), 0);
-    const cpTotal      = todayCPs.reduce((s: number, c: any) => s + Number(c.amount), 0);
+const core = coreQ.data ?? emptyCore;
+const { hourlyData, stockRows, todayCount, todayRev, cashRev, mpesaRev,
+        stockCount, lowCount, returnsAmt, pendingReqs } = core;
+const recentTxs = recentQ.data ?? [];
+const loading = coreQ.isPending;
+const recentLoading = coreQ.isPending || recentQ.data === undefined;
 
-    // Today's expenses (filter client-side to today window)
-    const todayExps: { amount: number; payment_method: string }[] =
-      (expRes.data || []).filter((e: any) => {
-        const d = new Date(e.created_at);
-        return d >= today && d < tomorrow;
-      });
-    const expensesTotal = todayExps.reduce((s, e) => s + (Number(e.amount) || 0), 0);
-    const cashExpenses  = todayExps.reduce((s: number, e: any) => s + (e.cash_amount  ?? (e.payment_method === "cash"  ? Number(e.amount) : 0)), 0);
-    const mpesaExpenses = todayExps.reduce((s: number, e: any) => s + (e.mpesa_amount ?? (e.payment_method === "mpesa" ? Number(e.amount) : 0)), 0);
-
-    // Today totals (gross)
-    const totalRev  = txData.reduce((s: number, t: any) => s + t.amount, 0);
-    const cashTotal = txData.reduce((s: number, t: any) =>
-      s + (t.cash_amount  ?? (t.payment_method === "cash"  ? t.amount : 0)), 0);
-    const mpesaTotal = txData.reduce((s: number, t: any) =>
-      s + (t.mpesa_amount ?? (t.payment_method === "mpesa" ? t.amount : 0)), 0);
-    setTodayCount(txData.length);
-
-    // Fetch today's returns and deduct from revenue
-    const txIds = txData.map((t: any) => t.id);
-    let returnsTotal = 0, cashReturns = 0, mpesaReturns = 0;
-    if (txIds.length > 0) {
-      const { data: returnsData } = await supabase
-        .rpc("get_transaction_returns", { p_transaction_ids: txIds });
-      for (const r of returnsData ?? []) {
-        const orig = txData.find((t: any) => t.id === r.original_transaction_id);
-        // Cap deduction at what was actually received — credit sales (amount=0) deduct nothing
-        const effectiveRefund = orig ? Math.min(r.amount_refunded, orig.amount) : 0;
-        returnsTotal += effectiveRefund;
-        if (orig && effectiveRefund > 0) {
-          if (orig.payment_method === "cash") {
-            cashReturns += effectiveRefund;
-          } else if (orig.payment_method === "mpesa") {
-            mpesaReturns += effectiveRefund;
-          } else if (orig.payment_method === "split" && orig.amount > 0) {
-            cashReturns  += effectiveRefund * (orig.cash_amount  ?? 0) / orig.amount;
-            mpesaReturns += effectiveRefund * (orig.mpesa_amount ?? 0) / orig.amount;
-          }
-        }
-      }
-    }
-    setReturnsAmt(returnsTotal);
-    setTodayRev(Math.max(0, totalRev  + cpTotal      - returnsTotal  - expensesTotal));
-    setCashRev(Math.max(0,  cashTotal  + cpCashTotal  - cashReturns  - cashExpenses));
-    setMpesaRev(Math.max(0, mpesaTotal + cpMpesaTotal - mpesaReturns - mpesaExpenses));
-
-    // Hourly (6AM–8PM)
-    setHourlyData(HOURS.map(h => {
-      const hTxs = txData.filter((t: any) => new Date(t.created_at).getHours() === h);
-      return { hour: h, label: hourLabel(h), count: hTxs.length, revenue: hTxs.reduce((s: number, t: any) => s + t.amount, 0) };
-    }));
-
-    // Stock
-    const lowAllocs = allocs.filter((a: any) => a.allocated > 0 && a.remaining / a.allocated < 0.2);
-    setStockCount(allocs.length);
-    setLowCount(lowAllocs.length);
-
-    // Stock rows with names
-    if (allocs.length > 0) {
-      const pIds = allocs.map((a: any) => a.product_id).filter(Boolean);
-      const { data: prodsData } = await supabase.from("products").select("id, name").in("id", pIds);
-      const pm: Record<string, string> = {};
-      for (const p of prodsData || []) pm[p.id] = p.name;
-      setStockRows(
-        [...allocs]
-          .sort((a: any, b: any) => (a.remaining / Math.max(a.allocated, 1)) - (b.remaining / Math.max(b.allocated, 1)))
-          .slice(0, 7)
-          .map((a: any) => ({ name: pm[a.product_id] || "—", remaining: a.remaining, allocated: a.allocated }))
-      );
-    }
-
-
-    // Requests
-    setPendingReqs((reqRes.data || []).length);
-
-    // Recent txs (top 8 today)
-     // Recent txs (top 8 today)
-const recentRaw = txData.slice(0, 8);
-
-const pIds2      = [...new Set(recentRaw.map((t: any) => t.product_id).filter(Boolean))]      as string[];
-const customIds2 = [...new Set(recentRaw.map((t: any) => t.custom_item_id).filter(Boolean))] as string[];
-
-// Credit txs whose row carries neither a product_id, a custom_item_id,
-// nor an inline product_name — the only remaining handle is credit_sale_id.
-const creditIds2 = [...new Set(
-  recentRaw
-    .filter((t: any) =>
-      (t.status === "credit" || t.status === "credit_partial") &&
-      t.credit_sale_id &&
-      !t.product_id && !t.custom_item_id && !t.product_name
-    )
-    .map((t: any) => t.credit_sale_id)
-)] as string[];
-
-const pm2: Record<string, { name: string; image_url: string | null }> = {};
-
-const [pd2Res, cd2Res, cs2Res] = await Promise.all([
-  pIds2.length > 0
-    ? supabase.from("products").select("id, name, image_url").in("id", pIds2)
-    : Promise.resolve({ data: [] as any[] }),
-
-  customIds2.length > 0
-    ? supabase.from("shop_custom_items").select("id, name").in("id", customIds2)
-    : Promise.resolve({ data: [] as any[] }),
-
-  // Wildcard select — we don't know which column carries the name on
-  // shop_credit_sales, so grab the whole row and pick the first one that exists.
-  creditIds2.length > 0
-    ? supabase.from("shop_credit_sales").select("*").in("id", creditIds2)
-    : Promise.resolve({ data: [] as any[] }),
-]);
-
-for (const p of (pd2Res.data ?? []) as any[]) {
-  pm2[p.id] = { name: p.name, image_url: productImageUrl(p.image_url) };
-}
-for (const c of (cd2Res.data ?? []) as any[]) {
-  pm2[c.id] = { name: c.name, image_url: null };
-}
-
-// Map credit_sale_id → item name so the mapping loop below can resolve it
-// Map credit_sale_id → item name so the mapping loop below can resolve it.
-// shop_credit_sales has no name column — the names live inside `items`
-// (a JSON array of { name|productName, qty|quantity, price|unitPrice, ... }).
-const creditNameById: Record<string, string> = {};
-for (const cs of (cs2Res.data ?? []) as any[]) {
-  const items = Array.isArray(cs.items) ? cs.items : [];
-  const first = items[0] ?? null;
-
-  const firstName =
-    first?.name ||
-    first?.product_name ||
-    first?.productName ||
-    first?.item_name ||
-    first?.title ||
-    null;
-
-  const name =
-    firstName
-      ? (items.length > 1 ? `${firstName} +${items.length - 1} more` : firstName)
-      : "Credit Sale";
-
-  creditNameById[cs.id] = name;
-}
-
-    // Fetch returns for the recent transactions to show return badges
-    const recentIds = recentRaw.map((t: any) => t.id);
-    const returnsMap: Record<string, { qty: number; total: number }> = {};
-    if (recentIds.length > 0) {
-      const { data: retData } = await supabase.rpc("get_transaction_returns", { p_transaction_ids: recentIds });
-      for (const r of retData || []) {
-        if (!returnsMap[r.original_transaction_id]) returnsMap[r.original_transaction_id] = { qty: 0, total: 0 };
-        returnsMap[r.original_transaction_id].qty   += r.quantity_returned ?? 0;
-        returnsMap[r.original_transaction_id].total += r.amount_refunded   ?? 0;
-      }
-    }
-
-    setRecentTxs(recentRaw.map((t: any) => {
-      const ret = returnsMap[t.id];
-      const fullReturn = ret && ret.total >= t.amount;
-    
-      // Resolve against whichever id the row carries (stock product OR custom item)
-      const lookupId = t.product_id ?? t.custom_item_id ?? null;
-      const resolved = lookupId ? pm2[lookupId] : undefined;
-    
-      const nameFromCredit = t.credit_sale_id ? creditNameById[t.credit_sale_id] : undefined;
-    
-      const productName =
-        resolved?.name ??
-        t.product_name ??
-        nameFromCredit ??
-        (t.status === "credit_partial" ? "Credit Sale (Partial Payment)"
-         : t.status === "credit"       ? "Credit Sale (Unpaid)"
-         : "—");
-    
-      return {
-        id: t.id, amount: t.amount,
-        product_name:      productName,
-        product_image_url: resolved?.image_url ?? null,
-        payment_method:    t.payment_method,
-        created_at:        t.created_at,
-        status:            t.status ?? null,
-        returned:          !!ret && fullReturn,
-        partial_return:    !!ret && !fullReturn,
-      };
-    }));
-
-    setLoading(false);
-  }, [shop]);
-
-  useEffect(() => { fetchAll(); }, [fetchAll]);
 
   useEffect(() => {
     const q = getQueue();
@@ -636,7 +575,7 @@ for (const cs of (cs2Res.data ?? []) as any[]) {
         })()}
 
         {/* ── Recent transactions ── */}
-        <div className="section" style={{ animationDelay: "0.22s" }}>
+        <div className="section" ref={recentRef} style={{ animationDelay: "0.22s" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
             <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.08em" }}>Recent Transactions</div>
             <button onClick={() => navigate("/pos/transactions")}
@@ -644,7 +583,7 @@ for (const cs of (cs2Res.data ?? []) as any[]) {
               View all →
             </button>
           </div>
-          {loading
+          {recentLoading
             ? <div style={{ height: 80, display: "flex", alignItems: "center", justifyContent: "center" }}>{spin}</div>
             : (recentTxs.length === 0 && queuedCount === 0)
               ? (

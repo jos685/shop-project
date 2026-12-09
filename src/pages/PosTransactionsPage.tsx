@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback, useRef} from "react";
+import { useState, useEffect, useCallback} from "react";
+import { useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { useShopAuth } from "../context/ShopAuthContext";
 import { useTheme } from "../context/ThemeContext";
@@ -54,6 +55,11 @@ interface TxnSummary {
   exchange_value: number;
   commission_clawback: number;
 }
+
+
+type CreditPaymentRow = { id: string; credit_sale_id: string; amount: number; payment_method: string; cash_amount: number; mpesa_amount: number; mpesa_ref: string | null; customer_name: string | null; customer_phone: string | null; created_at: string };
+
+type ExpenseRow = { id: string; amount: number; description: string; payment_method: string; cash_amount: number; mpesa_amount: number; logged_by: string; logged_by_name: string; created_at: string; source: "shop" | "owner" | "loan" | "other"; source_label: string | null };
 
 
 interface SaleGroup {
@@ -184,6 +190,154 @@ function EditChip({ children, onClick, color, title }: {
   );
 }
 
+async function fetchSellers(shopId: string) {
+  const { data } = await supabase.rpc("get_shop_sellers", { p_shop_id: shopId });
+  return (data ?? []) as any[];
+}
+
+// Names/images for the rows on this page. Runs in parallel with the returns request.
+async function enrichTx(txData: any[], sellers: any[]): Promise<LocalTransaction[]> {
+  const sellerMap: Record<string, { name: string; code: string }> = {};
+  for (const a of sellers) sellerMap[a.agent_id] = { name: a.agent_name, code: a.agent_code ?? "" };
+
+  const productIds = [...new Set(txData.map(t => t.product_id).filter(Boolean))] as string[];
+  const customIds  = [...new Set(txData.map(t => t.custom_item_id).filter(Boolean))] as string[];
+
+  const [prodRes, customRes] = await Promise.all([
+    productIds.length
+      ? supabase.from("products").select("id, name, sku, image_url, batch_label, attributes").in("id", productIds)
+      : Promise.resolve({ data: [] as any[] }),
+    customIds.length
+      ? supabase.from("shop_custom_items").select("id, name").in("id", customIds)
+      : Promise.resolve({ data: [] as any[] }),
+  ]);
+
+  const map: Record<string, { name: string; sku: string; image_url?: string | null; batch_label?: string | null; attributes?: any }> = {};
+  for (const p of (prodRes.data ?? []) as any[]) {
+    map[p.id] = { name: p.name, sku: p.sku ?? "", image_url: productImageUrl(p.image_url), batch_label: p.batch_label, attributes: p.attributes };
+  }
+  for (const c of (customRes.data ?? []) as any[]) map[c.id] = { name: c.name, sku: "", image_url: null };
+
+  return txData.map((t: any) => {
+    const lookupId = t.product_id ?? t.custom_item_id ?? null;
+    const resolved = lookupId ? map[lookupId] : undefined;
+    let baseName = t.product_name ?? resolved?.name ?? "—";
+
+    if (resolved?.attributes && typeof resolved.attributes === "object") {
+      const bits = [resolved.attributes.Size, resolved.attributes.Color].filter(Boolean);
+      if (bits.length > 0 && !bits.every(b => baseName.includes(String(b)))) {
+        baseName = `${baseName} · ${bits.join(" · ")}`;
+      }
+    }
+
+    return {
+      id: t.id, amount: t.amount, quantity: t.quantity,
+      payment_method: t.payment_method, cash_amount: t.cash_amount, mpesa_amount: t.mpesa_amount,
+      mpesa_ref: t.mpesa_ref ?? null, created_at: t.created_at,
+      product_name:
+        t.status === "credit_partial" ? "Credit Sale (Partial Payment)"
+        : t.status === "credit"       ? "Credit Sale (Unpaid)"
+        : baseName,
+      product_sku: resolved?.sku ?? "",
+      product_image_url: resolved?.image_url ?? null,
+      product_id: t.product_id ?? null,
+      custom_item_id: t.custom_item_id ?? null,
+      seller_name: sellerMap[t.seller_agent_id]?.name ?? "Unknown",
+      seller_code: sellerMap[t.seller_agent_id]?.code ?? "",
+      seller_agent_id: t.seller_agent_id ?? null,
+      customer_phone: t.customer_phone ?? null,
+      unit_price: t.unit_price ?? null,
+      receipt_sent: t.receipt_sent ?? null,
+      receipt_phone: t.receipt_phone ?? null,
+      status: t.status ?? null,
+      commission_rate: t.commission_rate ?? null,
+      commission_earned: t.commission_earned ?? null,
+      credit_sale_id: t.credit_sale_id ?? null,
+      batch_label: resolved?.batch_label ?? null,
+    };
+  });
+}
+
+async function fetchTransactionsData(
+  shopId: string, filter: DateFilter, customMode: CustomMode, customValue: string,
+  page: number, getSellers: () => Promise<any[]>,
+) {
+  let pStart: string | null = null;
+  let pEnd: string | null = null;
+  if (filter === "custom") {
+    const range = getCustomRange(customMode, customValue);
+    if (range) { pStart = range.start.toISOString(); pEnd = range.end.toISOString(); }
+  } else {
+    const s = getStartDate(filter);
+    if (s) pStart = s.toISOString();
+  }
+  const range = { p_shop_id: shopId, p_start: pStart, p_end: pEnd };
+
+  const sellersP = getSellers();   // starts now, runs alongside everything below
+
+  // WAIT 1: five independent requests together
+  const [txRes, expRes, cpRes, sumRes, retSumRes] = await Promise.allSettled([
+    supabase.rpc("get_shop_transactions", { ...range, p_limit: PAGE_SIZE + 1, p_offset: (page - 1) * PAGE_SIZE }),
+    supabase.rpc("get_shop_expenses_range", range),
+    supabase.rpc("get_shop_credit_payments_range", range),
+    supabase.rpc("get_shop_transactions_summary", range),
+    supabase.rpc("get_shop_returns_summary", range),
+  ]);
+
+  if (txRes.status === "rejected") throw txRes.reason;
+  if (txRes.value.error) throw new Error(txRes.value.error.message);
+  const txData: any[] = txRes.value.data ?? [];
+  const rows = txData.slice(0, PAGE_SIZE);
+  const hasNext = txData.length > PAGE_SIZE;
+
+  // WAIT 2: names + returns together (both only need the rows from wait 1)
+  const [transactions, retRes] = await Promise.all([
+    sellersP.then(s => enrichTx(rows, s)),
+    rows.length
+      ? supabase.rpc("get_transaction_returns", { p_transaction_ids: rows.map(r => r.id) })
+      : Promise.resolve({ data: [] as any[] }),
+  ]);
+
+  const returnsMap: Record<string, TransactionReturn[]> = {};
+  for (const r of (retRes.data ?? []) as any[]) {
+    (returnsMap[r.original_transaction_id] ??= []).push(r as TransactionReturn);
+  }
+
+  const s  = sumRes.status    === "fulfilled" ? sumRes.value.data?.[0]    : null;
+  const rs = retSumRes.status === "fulfilled" ? retSumRes.value.data?.[0] : null;
+  const summary: TxnSummary | null = s ? {
+    total_amount: Number(s.total_amount) || 0, total_cash: Number(s.total_cash) || 0,
+    total_mpesa: Number(s.total_mpesa) || 0, total_quantity: Number(s.total_quantity) || 0,
+    txn_count: Number(s.txn_count) || 0, commission_earned: Number(s.commission_earned) || 0,
+    total_refunded: Number(rs?.total_refunded) || 0, cash_refunded: Number(rs?.cash_refunded) || 0,
+    mpesa_refunded: Number(rs?.mpesa_refunded) || 0, exchange_value: Number(rs?.exchange_value) || 0,
+    commission_clawback: Number(rs?.commission_clawback) || 0,
+  } : null;
+
+  const expData = expRes.status === "fulfilled" ? expRes.value.data : null;
+  const cpData  = cpRes.status  === "fulfilled" ? cpRes.value.data  : null;
+
+  const expenses: ExpenseRow[] = (expData ?? []).map((e: any) => ({
+    id: e.id, amount: Number(e.amount) || 0, description: e.description || "Expense",
+    payment_method: e.payment_method || "cash",
+    cash_amount: Number(e.cash_amount) || 0, mpesa_amount: Number(e.mpesa_amount) || 0,
+    logged_by: e.logged_by || "", logged_by_name: e.logged_by_name || "",
+    created_at: e.created_at, source: (e.source ?? "shop") as ExpenseRow["source"],
+    source_label: e.source_label ?? null,
+  }));
+
+  const creditPayments: CreditPaymentRow[] = (cpData ?? []).map((c: any) => ({
+    id: c.id, credit_sale_id: c.credit_sale_id, amount: Number(c.amount) || 0,
+    payment_method: c.payment_method || "cash",
+    cash_amount: Number(c.cash_amount) || 0, mpesa_amount: Number(c.mpesa_amount) || 0,
+    mpesa_ref: c.mpesa_ref || null, customer_name: c.customer_name || null,
+    customer_phone: c.customer_phone || null, created_at: c.created_at,
+  }));
+
+  return { transactions, returnsMap, summary, expenses, creditPayments, hasNext };
+}
+
+
 export default function PosTransactionsPage() {
   const { shop } = useShopAuth();
   const { theme } = useTheme();
@@ -191,18 +345,19 @@ export default function PosTransactionsPage() {
   const navigate = useNavigate();
   const [receiptChoice, setReceiptChoice] = useState<SaleGroup | null>(null);
 
+  const [filterSheetOpen, setFilterSheetOpen] = useState(false);
+  const businessInfo = useBusinessInfo(shop);
+  const [waModalData, setWaModalData] = useState<ReceiptData | null>(null);
+  const [isMobile, setIsMobile]         = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth < 768 : false
+  );
+
   const [queuedSales, setQueuedSales]   = useState<QueuedSale[]>([]);
   const [expandedQ,   setExpandedQ]     = useState<string | null>(null);
 
-  type CreditPaymentRow = { id: string; credit_sale_id: string; amount: number; payment_method: string; cash_amount: number; mpesa_amount: number; mpesa_ref: string | null; customer_name: string | null; customer_phone: string | null; created_at: string };
+  
   const [transactions, setTransactions] = useState<LocalTransaction[]>([]);
-  const [shopExpenses, setShopExpenses] = useState<{ id: string; amount: number; description: string; payment_method: string; cash_amount: number; mpesa_amount: number; logged_by: string; logged_by_name: string; created_at: string; source: "shop" | "owner" | "loan" | "other"; source_label: string | null; }[]>([]);
-  const [creditPaymentRows, setCreditPaymentRows] = useState<CreditPaymentRow[]>([]);
-  const [fetchError, setFetchError]     = useState<string | null>(null);
-  const [loading, setLoading]           = useState(true);
   const [page, setPage]               = useState(1);
-  const [hasNextPage, setHasNextPage] = useState(false);
-  const filterKeyRef                  = useRef("");
   const [filter, setFilter]             = useState<DateFilter>("today");
   const [customMode,  setCustomMode]    = useState<CustomMode>("day");
   const [customValue, setCustomValue]   = useState("");
@@ -212,13 +367,7 @@ export default function PosTransactionsPage() {
   const [typeFilter,   setTypeFilter]   = useState<"all" | "sales" | "expenses" | "returns">("all");
   const [expanded, setExpanded]         = useState<string | null>(null);
   const [sellerFilter, setSellerFilter] = useState<string>("all");
-  const [summary, setSummary] = useState<TxnSummary | null>(null);
-  const [filterSheetOpen, setFilterSheetOpen] = useState(false);
-  const businessInfo = useBusinessInfo(shop);
-  const [waModalData, setWaModalData] = useState<ReceiptData | null>(null);
-  const [isMobile, setIsMobile]         = useState<boolean>(() =>
-    typeof window !== "undefined" ? window.innerWidth < 768 : false
-  );
+ 
 
     // ── Edit Date Flow ──
   const [editDateModal, setEditDateModal] = useState<{ group: SaleGroup; newDate: string } | null>(null);
@@ -288,8 +437,60 @@ export default function PosTransactionsPage() {
   // Reload queued sales whenever the queue changes
   useEffect(() => { setQueuedSales(getQueue()); }, [pendingCount]);
 
-  const productMapRef = useRef<Record<string, { name: string; sku: string; image_url?: string | null; batch_label?: string | null; attributes?: any }>>({});
-  const sellerMapRef  = useRef<Record<string, { name: string; code: string }>>({});
+  const qc = useQueryClient();
+
+// Changing a filter sends you back to page 1
+useEffect(() => { setPage(1); }, [filter, customMode, customValue]);
+
+const txQ = useQuery({
+  queryKey: ["pos-transactions", shop?.id, filter, customMode, customValue, page],
+  queryFn: () => fetchTransactionsData(
+    shop!.id, filter, customMode, customValue, page,
+    () => qc.fetchQuery({
+      queryKey: ["pos-sellers", shop!.id],
+      queryFn: () => fetchSellers(shop!.id),
+      staleTime: 10 * 60_000,
+    }),
+  ),
+  enabled: !!shop,
+  staleTime: 30_000,
+  gcTime: 1000 * 60 * 60,
+  placeholderData: keepPreviousData,   // keep old rows while a new filter/page loads
+  refetchInterval: 30_000,             // replaces your setInterval poll
+  refetchOnWindowFocus: true,          // replaces your visibilitychange handlers
+  retry: 1, retryDelay: 800,           // replaces your manual retry
+  networkMode: "always",
+  refetchOnMount: "always",    //fetch new data when the component mounts, even if the data is already cached
+});
+
+const sellersQ = useQuery({
+  queryKey: ["pos-sellers", shop?.id],
+  queryFn: () => fetchSellers(shop!.id),
+  enabled: !!shop,
+  staleTime: 10 * 60_000,
+});
+const sellerOptions = (sellersQ.data ?? []).map((s: any) => ({ id: s.agent_id, name: s.agent_name }));
+
+// Values the rest of your page already uses, now derived from the query
+const loading           = txQ.isPending;
+const fetchError        = txQ.error ? (txQ.error as Error).message : null;
+const hasNextPage       = txQ.data?.hasNext ?? false;
+const summary           = txQ.data?.summary ?? null;
+const shopExpenses      = txQ.data?.expenses ?? [];
+const creditPaymentRows = txQ.data?.creditPayments ?? [];
+
+// Modals edit these two locally (optimistic), so they stay as state, synced from the query
+useEffect(() => {
+  if (!txQ.data) return;
+  setTransactions(txQ.data.transactions);
+  setReturnsMap(txQ.data.returnsMap);
+}, [txQ.data]);
+
+// Keeps every existing fetchTransactions(true) call in your modals working
+const fetchTransactions = (_silent?: boolean) => {
+  qc.invalidateQueries({ queryKey: ["pos-transactions"] });
+  qc.invalidateQueries({ queryKey: ["pos-dashboard"] });
+};
 
     // ── Fetch business name + expiry setting ─────────────────────────────
   const [expiryTracking, setExpiryTracking] = useState(false);
@@ -307,20 +508,6 @@ export default function PosTransactionsPage() {
       });
   }, [shop?.owner_id]);
 
-  // ── Fetch returns for loaded transactions (SECURITY DEFINER — bypasses RLS) ──
-  useEffect(() => {
-    if (!shop || transactions.length === 0) return;
-    const ids = transactions.map(t => t.id);
-    supabase.rpc("get_transaction_returns", { p_transaction_ids: ids })
-      .then(({ data }) => {
-        const map: Record<string, TransactionReturn[]> = {};
-        for (const r of data ?? []) {
-          if (!map[r.original_transaction_id]) map[r.original_transaction_id] = [];
-          map[r.original_transaction_id].push(r as TransactionReturn);
-        }
-        setReturnsMap(map);
-      });
-  }, [transactions, shop]);
 
   // ── Realtime: catch returns inserted from other pages (e.g. Credit tab) ─
   useEffect(() => {
@@ -388,9 +575,9 @@ function returnStatusBadge(status: ReturnStatus) {
  const loadReplaceStock = useCallback(async () => {
   if (!shop) return [];
   const { data } = await supabase
-    .from("shop_allocations")
-    .select("id, remaining, product_id, product_name, product_sku, product_price, product_unit")
-    .eq("shop_id", shop.id);
+  .from("shop_allocations")
+  .select("remaining, product_id, product_name, product_sku, product_price, product_unit, product:products(name, sku, price, unit, image_url, buying_price, attributes)")
+  .eq("shop_id", shop.id);
 
   const productIds = (data || []).map((a: any) => a.product_id).filter(Boolean);
   const productsMap: Record<string, any> = {};
@@ -1094,6 +1281,7 @@ async function handleSavePayment() {
         }
         return next;
       });
+      fetchTransactions(true) // Refresh the list to reflect returned items
       setReturnSuccess(true);
       setTimeout(() => {
         setReturnModal(null);
@@ -1106,275 +1294,7 @@ async function handleSavePayment() {
     }
   }
 
-  const enrichRows = useCallback(async (
-    txData: any[],
-    existingProductMap: Record<string, { name: string; sku: string; image_url?: string | null; batch_label?: string | null; attributes?: any }>, 
-    existingSellerMap: Record<string, { name: string; code: string }>,
-  ): Promise<LocalTransaction[]> => {
-    if (!shop) return [];
-
-    const newProductIds = [...new Set(txData.map((t: any) => t.product_id).filter((id: string) => id && !existingProductMap[id]))];
-    const newAgentIds   = [...new Set(txData.map((t: any) => t.seller_agent_id).filter((id: string) => id && !existingSellerMap[id]))];
-
-        if (newProductIds.length > 0) {
-      const { data: prodsData } = await supabase
-        .from("products")
-        .select("id, name, sku, image_url, batch_label, attributes") 
-        .in("id", newProductIds);
-      for (const p of prodsData ?? []) {
-        existingProductMap[p.id] = { 
-          name: p.name, 
-          sku: p.sku ?? "", 
-          image_url: productImageUrl(p.image_url),
-          batch_label: p.batch_label,
-          attributes: p.attributes 
-        };
-      }
-    }
-
-    // Preload names for unlisted items — resolved via custom_item_id on the row.
-    const newCustomIds = [...new Set(
-      txData
-        .map((t: any) => t.custom_item_id)
-        .filter((id: string | null): id is string => !!id && !existingProductMap[id])
-    )];
-    if (newCustomIds.length > 0) {
-      const { data: customData } = await supabase
-        .from("shop_custom_items")
-        .select("id, name")
-        .in("id", newCustomIds);
-      for (const c of customData ?? []) {
-        existingProductMap[c.id] = { name: c.name, sku: "", image_url: null };
-      }
-    }
-
-        if (newAgentIds.length > 0) {
-      // REVERT BACK TO RPC:
-      const { data: agentData } = await supabase.rpc("get_shop_sellers", { p_shop_id: shop.id });
-      
-      for (const a of agentData ?? []) {
-        existingSellerMap[a.agent_id] = { name: a.agent_name, code: a.agent_code ?? "" };
-      }
-    }
-
-    return txData.map((t: any) => {
-  const lookupId = t.product_id ?? t.custom_item_id ?? null;
-  const resolved = lookupId ? existingProductMap[lookupId] : undefined;
-
-  // Priority order:
-  //   1. t.product_name — the name that was actually stored on the sale
-  //      row. Newer sales carry the full variant ("Nike · 32 · red"),
-  //      older sales carry only the parent ("Nike") and will be enriched
-  //      below.
-  //   2. resolved.name — current name in the products table (fallback
-  //      if the sale row has no name at all).
-  //   3. "—"
-  let baseName = t.product_name ?? resolved?.name ?? "—";
-
-  // Append attributes only if they aren't already in the name.
-  // This avoids "Nike · 32 · red · 32 / red" for new sales where
-  // product_name was already stored variant-aware.
-  if (resolved?.attributes && typeof resolved.attributes === "object") {
-    const size  = resolved.attributes.Size;
-    const color = resolved.attributes.Color;
-    const bits  = [size, color].filter(Boolean);
-
-    if (bits.length > 0) {
-      const alreadyHasAll = bits.every(b => baseName.includes(String(b)));
-      if (!alreadyHasAll) {
-        baseName = `${baseName} · ${bits.join(" · ")}`;
-      }
-    }
-  }
-      
-      return {
-        id:             t.id,
-        amount:         t.amount,
-        quantity:       t.quantity,
-        payment_method: t.payment_method,
-        cash_amount:    t.cash_amount,
-        mpesa_amount:   t.mpesa_amount,
-        mpesa_ref:      t.mpesa_ref ?? null,
-        created_at:     t.created_at,
-        product_name:
-          t.status === "credit_partial" ? "Credit Sale (Partial Payment)"
-          : t.status === "credit"       ? "Credit Sale (Unpaid)"
-          : baseName,
-        product_sku:       resolved?.sku       ?? "",
-        product_image_url: resolved?.image_url ?? null,
-        product_id:        t.product_id        ?? null,
-        custom_item_id:    t.custom_item_id    ?? null,
-        seller_name:    existingSellerMap[t.seller_agent_id]?.name ?? "Unknown",
-        seller_code:    existingSellerMap[t.seller_agent_id]?.code ?? "",
-        seller_agent_id: t.seller_agent_id ?? null,
-        customer_phone: t.customer_phone ?? null,
-        unit_price:        t.unit_price ?? null,
-        receipt_sent:      t.receipt_sent ?? null,
-        receipt_phone:     t.receipt_phone ?? null,
-        status:            t.status ?? null,
-        commission_rate:   t.commission_rate ?? null,
-        commission_earned: t.commission_earned ?? null,
-        credit_sale_id:    t.credit_sale_id ?? null,
-        batch_label:       resolved?.batch_label ?? null,
-      };
-    });
-  }, [shop]);
-
-  const fetchTransactions = useCallback(async (silent = false) => {
-    if (!shop) return;
-    if (!silent) setLoading(true);
-    productMapRef.current = {};
-    sellerMapRef.current  = {};
-
-    const fk = `${filter}|${customMode}|${customValue}`;
-    if (filterKeyRef.current !== fk) {
-      filterKeyRef.current = fk;
-      if (page !== 1) { setPage(1); return; }
-    }
-
-    let pStart: string | undefined;
-    let pEnd:   string | undefined;
-    if (filter === "custom") {
-      const range = getCustomRange(customMode, customValue);
-      if (range) { pStart = range.start.toISOString(); pEnd = range.end.toISOString(); }
-    } else {
-      const startDate = getStartDate(filter);
-      if (startDate) pStart = startDate.toISOString();
-    }
-
-        // All queries use SECURITY DEFINER RPCs — bypasses RLS regardless of JWT state
-    // Promise.allSettled so a blipping fetch never kills the transaction load
-
-    
-    const [txResult, expResult, cpResult, summaryResult, retSummaryResult] = await Promise.allSettled([
-      supabase.rpc("get_shop_transactions", {
-        p_shop_id: shop.id,
-        p_start:   pStart ?? null,
-        p_end:     pEnd   ?? null,
-        p_limit:   PAGE_SIZE + 1,
-        p_offset:  (page - 1) * PAGE_SIZE,
-      }),
-      supabase.rpc("get_shop_expenses", { p_shop_id: shop.id }),
-      supabase.rpc("get_shop_credit_payments_all", { p_shop_id: shop.id }),
-       supabase.rpc("get_shop_transactions_summary", {
-      p_shop_id: shop.id,
-      p_start:   pStart ?? null,
-      p_end:     pEnd   ?? null,
-    }),
-      supabase.rpc("get_shop_returns_summary", {
-    p_shop_id: shop.id,
-    p_start:   pStart ?? null,
-    p_end:     pEnd   ?? null,
-  }),
-
-    ]);
-
-    // Auto-retry transactions once on transient network failure
-    let txData: any[] | null = null;
-    let txError: any = null;
-    if (txResult.status === "fulfilled") {
-      txData  = txResult.value.data;
-      txError = txResult.value.error;
-    } else {
-      // First attempt failed — retry once after 800ms
-      await new Promise(r => setTimeout(r, 800));
-      const retry = await supabase.rpc("get_shop_transactions", {
-        p_shop_id: shop.id, p_start: pStart ?? null, p_end: pEnd ?? null,
-        p_limit: PAGE_SIZE + 1, p_offset: (page - 1) * PAGE_SIZE,
-      });
-      txData  = retry.data;
-      txError = retry.error;
-    }
-
-    const s  = summaryResult.status === "fulfilled"    ? summaryResult.value.data?.[0]    : null;
-const rs = retSummaryResult.status === "fulfilled" ? retSummaryResult.value.data?.[0] : null;
-
-setSummary(s ? {
-  total_amount:      Number(s.total_amount)      || 0,
-  total_cash:        Number(s.total_cash)        || 0,
-  total_mpesa:       Number(s.total_mpesa)       || 0,
-  total_quantity:    Number(s.total_quantity)    || 0,
-  txn_count:         Number(s.txn_count)         || 0,
-  commission_earned: Number(s.commission_earned) || 0,
-  total_refunded:       Number(rs?.total_refunded)       || 0,
-  cash_refunded:        Number(rs?.cash_refunded)        || 0,
-  mpesa_refunded:       Number(rs?.mpesa_refunded)       || 0,
-  exchange_value:       Number(rs?.exchange_value)       || 0,
-  commission_clawback:  Number(rs?.commission_clawback)  || 0,
-} : null);
-    const expData = expResult.status === "fulfilled" ? expResult.value.data : null;
-    const cpData  = cpResult.status  === "fulfilled" ? cpResult.value.data  : null;
-
-    if (txError) { console.error("shop_transactions fetch error:", txError); setFetchError(txError.message); setLoading(false); return; }
-    if (!txData) { setFetchError("No data returned"); setLoading(false); return; }
-    setFetchError(null);
-
-    // Filter expenses client-side to match the active date window
-   const allExps: {
-      id: string; amount: number; description: string;
-      payment_method: string; cash_amount: number; mpesa_amount: number;
-      logged_by: string; logged_by_name: string; created_at: string;
-      source: "shop" | "owner" | "loan" | "other";
-      source_label: string | null;
-    }[] = (expData || []).map((e: any) => ({
-      id:             e.id,
-      amount:         Number(e.amount) || 0,
-      description:    e.description || "Expense",
-      payment_method: e.payment_method || "cash",
-      cash_amount:    Number(e.cash_amount)  || 0,
-      mpesa_amount:   Number(e.mpesa_amount) || 0,
-      logged_by:      e.logged_by      || "",
-      logged_by_name: e.logged_by_name || "",
-      created_at:     e.created_at,
-      source:         (e.source ?? "shop") as "shop" | "owner" | "loan" | "other",
-      source_label:   e.source_label ?? null,
-    }));
-
-    const filteredExps = allExps.filter(e => {
-      const d = new Date(e.created_at);
-      if (filter === "custom") {
-        const range = getCustomRange(customMode, customValue);
-        if (!range) return true;
-        return d >= range.start && d <= range.end;
-      }
-      const startDate = getStartDate(filter);
-      return startDate ? d >= startDate : true;
-    });
-
-    const allCPs = (cpData || []).map((c: any) => ({
-      id:               c.id,
-      credit_sale_id:   c.credit_sale_id,
-      amount:           Number(c.amount) || 0,
-      payment_method:   c.payment_method || "cash",
-      cash_amount:      Number(c.cash_amount)  || 0,
-      mpesa_amount:     Number(c.mpesa_amount) || 0,
-      mpesa_ref:        c.mpesa_ref        || null,
-      customer_name:    c.customer_name    || null,
-      customer_phone:   c.customer_phone   || null,
-      created_at:       c.created_at,
-    }));
-
-    const filteredCPs = allCPs.filter((c: CreditPaymentRow) => {
-      const d = new Date(c.created_at);
-      if (filter === "custom") {
-        const range = getCustomRange(customMode, customValue);
-        if (!range) return true;
-        return d >= range.start && d <= range.end;
-      }
-      const startDate = getStartDate(filter);
-      return startDate ? d >= startDate : true;
-    });
-
-    const rows = txData.slice(0, PAGE_SIZE);
-    const more = txData.length > PAGE_SIZE;
-
-    const enriched = await enrichRows(rows, productMapRef.current, sellerMapRef.current);
-    setTransactions(enriched);
-    setShopExpenses(filteredExps);
-    setCreditPaymentRows(filteredCPs);
-    setHasNextPage(more);
-    setLoading(false);
-  }, [shop, filter, customMode, customValue, page, enrichRows]);
+  
 
   const goToPage = (p: number) => {
     if (p < 1) return;
@@ -1383,43 +1303,24 @@ setSummary(s ? {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  useEffect(() => { fetchTransactions(); }, [fetchTransactions]);
 
   useEffect(() => {
-    if (!shop) return;
+  if (!shop) return;
+  const onNewSale = (e: Event) => {
+    if ((e as CustomEvent).detail?.shopId === shop.id) txQ.refetch();
+  };
+  window.addEventListener("shop:new_sale", onNewSale);
 
-    // window event: fired by PosScan/offlineQueue after a successful insert (same process, no JWT needed)
-    const onNewSale = (e: Event) => {
-      if ((e as CustomEvent).detail?.shopId === shop.id) fetchTransactions(true);
-    };
-    window.addEventListener("shop:new_sale", onNewSale);
+  const expCh = supabase.channel(`shop-exp-changes-${shop.id}`)
+    .on("postgres_changes", { event: "*", schema: "public", table: "shop_expenses", filter: `shop_id=eq.${shop.id}` }, () => txQ.refetch())
+    .on("postgres_changes", { event: "*", schema: "public", table: "credit_payments", filter: `shop_id=eq.${shop.id}` }, () => txQ.refetch())
+    .subscribe();
 
-    // visibilitychange: refetch when user navigates back to this tab/page
-    const onVisible = () => { if (document.visibilityState === "visible") fetchTransactions(true); };
-    document.addEventListener("visibilitychange", onVisible);
-
-    // 30 s polling as a safety net (mirrors owner dashboard behaviour)
-    const poll = setInterval(() => fetchTransactions(true), 30_000);
-
-    // expenses + credit_payments: postgres_changes is fine here since fetch is via SECURITY DEFINER RPC
-    const expCh = supabase.channel(`shop-exp-changes-${shop.id}`)
-      .on("postgres_changes", {
-        event: "*", schema: "public", table: "shop_expenses",
-        filter: `shop_id=eq.${shop.id}`,
-      }, () => fetchTransactions(true))
-      .on("postgres_changes", {
-        event: "*", schema: "public", table: "credit_payments",
-        filter: `shop_id=eq.${shop.id}`,
-      }, () => fetchTransactions(true))
-      .subscribe();
-
-    return () => {
-      window.removeEventListener("shop:new_sale", onNewSale);
-      document.removeEventListener("visibilitychange", onVisible);
-      clearInterval(poll);
-      supabase.removeChannel(expCh);
-    };
-  }, [shop, fetchTransactions]);
+  return () => {
+    window.removeEventListener("shop:new_sale", onNewSale);
+    supabase.removeChannel(expCh);
+  };
+}, [shop, txQ.refetch]);
 
   // ── Realtime: owner flags/unflags shop transactions ─────────────────────
   useEffect(() => {
@@ -1439,30 +1340,6 @@ setSummary(s ? {
       .subscribe();
     return () => { supabase.removeChannel(ch); };
   }, [shop?.id]);
-
-  // Refetch returnsMap when user comes back to this page (catches returns done on Credit tab)
-  useEffect(() => {
-    const refetchReturns = () => {
-      if (document.visibilityState !== "visible" || transactions.length === 0 || !shop) return;
-      const ids = transactions.map(t => t.id);
-      supabase.rpc("get_transaction_returns", { p_transaction_ids: ids })
-        .then(({ data }) => {
-          const map: Record<string, TransactionReturn[]> = {};
-          for (const r of data ?? []) {
-            if (!map[r.original_transaction_id]) map[r.original_transaction_id] = [];
-            map[r.original_transaction_id].push(r as TransactionReturn);
-          }
-   
-          setReturnsMap(map);
-        });
-    };
-    document.addEventListener("visibilitychange", refetchReturns);
-    window.addEventListener("focus", refetchReturns);
-    return () => {
-      document.removeEventListener("visibilitychange", refetchReturns);
-      window.removeEventListener("focus", refetchReturns);
-    };
-  }, [shop, transactions]);
 
   
   async function handleResend(tx: LocalTransaction, phoneOverride?: string) {
@@ -1591,21 +1468,7 @@ setSummary(s ? {
   return                         { icon: "⚡", color: "#fbbf24", label: "Split"  };
 };
 
-    // ── Full seller list (not paginated) ──
-  const [allSellers, setAllSellers] = useState<{ id: string; name: string }[]>([]);
 
-  useEffect(() => {
-    if (!shop?.id) return;
-    // REVERT BACK TO RPC:
-    supabase.rpc("get_shop_sellers", { p_shop_id: shop.id })
-      .then(({ data }) => {
-        setAllSellers(
-          (data ?? []).map((s: any) => ({ id: s.agent_id, name: s.agent_name }))
-        );
-      });
-  }, [shop?.id]);
-
-  const sellerOptions = allSellers;
   const flaggedCount = transactions.filter(t => t.status === "review").length;
 
   const activeFilterCount = [

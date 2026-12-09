@@ -16,6 +16,7 @@ import ShopOnboardingTour  from "./components/ShopOnboardingTour";
 import ErrorBoundary       from "./components/ErrorBoundary";
 import { PwaUpdatePrompt, PwaInstallBanner, PwaReinstallNudge } from "./components/PwaPrompts";
 import PosPinSetupGate from "./components/PosPinSetupGate";
+import { useSaleRefresh } from "./lib/useSaleRefresh";
 import * as Sentry from "@sentry/react";
 
 const SentryRoutes = Sentry.wrapReactRouterRouting(Routes);
@@ -45,6 +46,8 @@ function PosApp() {
   const { shop, loading, hasAuthSession, logout } = useShopAuth();
   const [showTour, setShowTour] = useState(false);
   const [authTimeout, setAuthTimeout] = useState(false);
+
+  useSaleRefresh(); // Custom hook to listen for sale and stock change events and refresh queries
 
   useEffect(() => {
     const handler = () => setShowTour(true);
