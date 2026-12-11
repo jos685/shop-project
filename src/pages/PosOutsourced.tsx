@@ -8,6 +8,10 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { useTheme } from "../context/ThemeContext";
 import { supabase } from "../lib/supabase";
 import { sanitizeText, sanitizeAmount, sanitizeCode } from "../lib/sanitize";
+import AgentList from "../features/activity/shared/AgentList";
+import PinModal from "../features/activity/shared/PinModal";
+import type { PinLockout } from "../features/activity/shared/usePinLockout";
+import type { ShopAgent } from "../features/activity/shared/types";
 
 interface OutsourcedItem {
   id: string;
@@ -78,18 +82,10 @@ const STATUS_STYLE: Record<PayStatus, { label: string; color: string }> = {
 const methodLabel = (m: string | null) =>
   m === "cash" ? "💵 Cash" : m === "mpesa" ? "📱 M-Pesa" : m === "split" ? "⚡ Split" : "—";
 
-export default function PosOutsourced({
-  shop, agents: _agents, isMobile, isOnline, AgentList, PinModal,
-}: {
-  shop: any;
-  agents: any[];
-  isMobile: boolean;
-  isOnline: boolean;
-  AgentList: React.ComponentType<{ onSelect: (sa: any) => void }>;
-  PinModal: React.ComponentType<any>;
-}) {
+export default function PosOutsourced({ shop, agents, isMobile, isOnline, lockout }: { shop: any; agents: ShopAgent[], isMobile: boolean; isOnline: boolean; lockout: PinLockout; }) {
+
   const { theme } = useTheme();
-  void _agents;
+
 
   const [items, setItems]     = useState<OutsourcedItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -356,7 +352,7 @@ export default function PosOutsourced({
   const identityBlock = (validate: () => string, label: string) => (
     <div>
       <label style={{ ...lbl, marginBottom: 8 }}>{label}</label>
-      <AgentList onSelect={(sa: any) => {
+      <AgentList agents={agents} onSelect={(sa: any) => {
         const msg = validate();
         if (msg) { setError(msg); return; }
         setError(""); setAgent(sa); setPin(""); setPinError("");
@@ -675,6 +671,8 @@ export default function PosOutsourced({
                   agent={agent} pin={pin} setPin={setPin} pinError={pinError} setPinError={setPinError}
                   pinShake={pinShake} setPinShake={setPinShake} processing={processing}
                   onVerify={handleCost} onClose={resetPin}
+                  lockout={lockout}
+                  isMobile={isMobile}
                   title="Confirm Price Change" subtitle={`${costTarget.product_name} · ${fmt(v)} / unit`}
                 />
               )}
@@ -742,6 +740,8 @@ export default function PosOutsourced({
                   agent={agent} pin={pin} setPin={setPin} pinError={pinError} setPinError={setPinError}
                   pinShake={pinShake} setPinShake={setPinShake} processing={processing}
                   onVerify={handlePay} onClose={resetPin}
+                  lockout={lockout}
+                  isMobile={isMobile}
                   title="Confirm Payment" subtitle={`${who} · ${fmt(tot)} · ${pFunding === "shop" ? "shop till" : "outside funds"}`}
                 />
               )}

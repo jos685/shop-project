@@ -25,7 +25,7 @@ const hourLabel = (h: number) =>
   h === 12 ? "12PM" : h < 12 ? `${h}AM` : `${h - 12}PM`;
 
 interface HourData { hour: number; label: string; count: number; revenue: number; }
-interface StockRow { name: string; remaining: number; allocated: number; }
+interface StockRow { name: string; remaining: number; allocated: number; attributes?: { Size?: string; Color?: string } | null; }
 interface RecentTx { id: string; amount: number; product_name: string; product_image_url: string | null; payment_method: string; created_at: string; status: string | null; returned: boolean; partial_return: boolean; }
 
 // Smooth bezier path through points
@@ -121,7 +121,7 @@ async function fetchCore(shopId: string) {
             stockCount: products.length,
             lowCount: products.filter((a: any) => a.allocated > 0 && a.remaining / a.allocated < 0.2).length,
             stockRows: [...products].sort(byLowest).slice(0, 7)
-              .map((a: any) => ({ name: a.product?.name || "—", remaining: a.remaining, allocated: a.allocated })),
+              .map((a: any) => ({ name: a.product?.name || "—", remaining: a.remaining, allocated: a.allocated, attributes: a.product?.attributes })),
           };
         }
       }
@@ -136,7 +136,7 @@ async function fetchCore(shopId: string) {
   const [txRes, allocRes, reqRes, expRes, cpRes] = await Promise.all([
     supabase.rpc("get_shop_transactions", { ...range, p_limit: 1000, p_offset: 0 }),
     supabase.from("shop_allocations")
-      .select("remaining, allocated, product:products(name)").eq("shop_id", shopId),
+      .select("remaining, allocated, product:products(name, attributes)").eq("shop_id", shopId),
     supabase.from("shop_requests")
       .select("id", { count: "exact", head: true }).eq("shop_id", shopId).eq("status", "pending"),
     supabase.rpc("get_shop_expenses_range", range),
@@ -202,7 +202,7 @@ async function fetchCore(shopId: string) {
     stockCount: allocs.length,
     lowCount: allocs.filter(a => a.allocated > 0 && a.remaining / a.allocated < 0.2).length,
     stockRows: [...allocs].sort(byLowest).slice(0, 7)
-      .map(a => ({ name: a.product?.name || "—", remaining: a.remaining, allocated: a.allocated })),
+      .map(a => ({ name: a.product?.name || "—", remaining: a.remaining, allocated: a.allocated, attributes: a.product?.attributes })),
     pendingReqs: reqRes.count ?? 0,
     recentRaw: txData.slice(0, 8),
     returnsMap,
@@ -516,7 +516,14 @@ const recentLoading = coreQ.isPending || recentQ.data === undefined;
                       return (
                         <div key={i}>
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 5 }}>
-                            <span style={{ fontSize: 12, fontFamily: theme.font.mono, color: theme.text.secondary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "65%" }}>{r.name}</span>
+                            <span style={{ fontSize: 12, fontFamily: theme.font.mono, color: theme.text.secondary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "65%" }}>
+                              {r.name}
+                              {r.attributes && (
+                                <span style={{ color: theme.accent.cyan, fontWeight: 600 }}>
+                                  · {[r.attributes.Size, r.attributes.Color].filter(Boolean).join(" / ")}
+                                </span>
+                              )}
+                            </span>
                             <span style={{ fontSize: 12, fontFamily: theme.font.mono, fontWeight: 700, color: col, flexShrink: 0 }}>{r.remaining} left</span>
                           </div>
                           <div style={{ height: 5, borderRadius: 3, background: "rgba(255,255,255,0.07)" }}>

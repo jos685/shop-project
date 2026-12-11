@@ -44,6 +44,7 @@ export interface ReceiptData {
 /** BusinessInfo plus the two fields the receipt footer needs. */
 export type ReceiptBiz = BusinessInfo & {
   businessType?: string | null; // profiles.business_type
+  businessCode?: string | null;
   location?: string | null;     // where the shop is (from the shop record)
 };
 
@@ -53,7 +54,6 @@ export type ReceiptBiz = BusinessInfo & {
 export interface BusinessProfile {
   key: string;
   tagline: string; // "Dealers in …", shown under the shop name
-  thanks: string;  // "Thank you for ___ <shop name>"
   note: string;    // full footer note (screen / PDF / WhatsApp)
   smsNote: string; // short version for SMS (every extra segment costs money)
 }
@@ -62,60 +62,80 @@ const PROFILES: Record<string, BusinessProfile> = {
   electronics: {
     key: "electronics",
     tagline: "Dealers in phones, chargers, covers and accessories",
-    thanks: "Thank you for shopping at",
     note: "Please test your item before leaving and keep this receipt as proof of purchase.",
     smsNote: "Keep this receipt as proof of purchase.",
   },
   pharmacy: {
     key: "pharmacy",
     tagline: "Dealers in medicines and health products",
-    thanks: "Thank you for choosing",
     note: "Please check your medicines before leaving and take them as directed. Keep out of reach of children. Get well soon!",
     smsNote: "Take medicines as directed. Get well soon!",
   },
   apparel: {
     key: "apparel",
     tagline: "Dealers in shoes, apparel and accessories",
-    thanks: "Thank you for shopping at",
     note: "Please check the size and fit before leaving and keep this receipt as proof of purchase.",
     smsNote: "Keep this receipt as proof of purchase.",
   },
   supermarket: {
     key: "supermarket",
     tagline: "Dealers in groceries, household items and everyday essentials",
-    thanks: "Thank you for shopping at",
     note: "Please check your items and expiry dates before leaving. Thank you for shopping with us!",
     smsNote: "Thank you for shopping with us!",
   },
   bookshop: {
     key: "bookshop",
     tagline: "Dealers in books, stationery and school supplies",
-    thanks: "Thank you for shopping at",
     note: "Thank you for supporting reading and learning. Keep this receipt as proof of purchase.",
     smsNote: "Keep this receipt as proof of purchase.",
   },
   general: {
     key: "general",
     tagline: "",
-    thanks: "Thank you for shopping at",
     note: "",
     smsNote: "Thank you for your purchase!",
   },
 };
+
+
+/**
+ * Per-client copy overrides, keyed by business_code (case-insensitive).
+ * Only the fields you list here are overridden — everything else falls
+ * back to the category profile from PROFILES.
+ *
+ * ➜ Long term, move this to a `tagline` column on profiles and read it
+ *   from `biz`. Keeping it here is fine for one or two pilot clients.
+ */
+const PROFILE_OVERRIDES: Record<string, Partial<BusinessProfile>> = {
+  ADB895: {
+    tagline: "Dealers in laptops, computers and accessories",
+  },
+  // add more clients as needed:
+  // XYZ123: { tagline: "Dealers in …" },
+};
+
 
 /**
  * Maps whatever is stored in profiles.business_type to a copy profile.
  * Matches on keywords, so "Pharmacy / Chemist", "pharmacy" and "chemist"
  * all land on the same profile. Unknown values fall back to "general".
  */
-export function getBusinessProfile(type?: string | null): BusinessProfile {
+export function getBusinessProfile(
+  type?: string | null,
+  businessCode?: string | null
+): BusinessProfile {
   const t = (type ?? "").toLowerCase();
-  if (/pharm|chemist|drug|medic/.test(t)) return PROFILES.pharmacy;
-  if (/electr|phone|gadget/.test(t))      return PROFILES.electronics;
-  if (/shoe|apparel|cloth|fashion|boutique/.test(t)) return PROFILES.apparel;
-  if (/book|station/.test(t))             return PROFILES.bookshop;
-  if (/super|grocer|market/.test(t))      return PROFILES.supermarket;
-  return PROFILES.general;
+  let base: BusinessProfile;
+  if (/pharm|chemist|drug|medic/.test(t))              base = PROFILES.pharmacy;
+  else if (/electr|phone|gadget/.test(t))              base = PROFILES.electronics;
+  else if (/shoe|apparel|cloth|fashion|boutique/.test(t)) base = PROFILES.apparel;
+  else if (/book|station/.test(t))                     base = PROFILES.bookshop;
+  else if (/super|grocer|market/.test(t))              base = PROFILES.supermarket;
+  else                                                 base = PROFILES.general;
+
+  const code = (businessCode ?? "").trim().toUpperCase();
+  const override = code ? PROFILE_OVERRIDES[code] : undefined;
+  return override ? { ...base, ...override } : base;
 }
 
 /**
@@ -278,8 +298,8 @@ export const RECEIPT_CSS = `
 .rc-logo { display: block; margin: 0 auto 10px; max-height: 54px; max-width: 130px; object-fit: contain; border-radius: 8px; }
 .rc-biz { font-size: 19px; font-weight: 800; color: #0f172a; line-height: 1.2; word-break: break-word; }
 .rc-tag { margin-top: 4px; font-size: 12px; color: #64748b; }
-.rc-addr { margin-top: 4px; font-size: 12px; color: #475569; }
-.rc-phone { margin-top: 4px; font-size: 13px; font-weight: 600; color: #475569; }
+.rc-addr { margin-top: 6px; font-size: 12px; color: #0f172a; font-weight: 600; }
+.rc-phone { margin-top: 4px; font-size: 13px; font-weight: 800; color: #0f172a; }
 .rc-div { border-top: 1.5px dashed #cbd5e1; margin: 14px 0; }
 .rc-row { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 5px; }
 .rc-k { color: #64748b; flex-shrink: 0; }
@@ -309,17 +329,16 @@ export const RECEIPT_CSS = `
 .rc-credit .r.bal { font-weight: 800; }
 .rc-foot { text-align: center; font-size: 12px; color: #64748b; line-height: 1.55; }
 .rc-foot strong { color: #0f172a; }
-.rc-note { margin-top: 8px; }
+.rc-note { margin-top: 6px; font-size: 11px; color: #94a3b8; line-height: 1.4; padding: 0 10px; }
 .rc-loc { margin-top: 8px; color: #334155; }
-.rc-pw { margin-top: 12px; font-size: 10px; color: #94a3b8; }
-.rc-pw a { color: #94a3b8; text-decoration: underline; }
+.rc-pw { margin-top: 12px; font-size: 10px; color: #0f1010; }
+.rc-pw a { color: #5c6168; text-decoration: underline; }
 `;
 
 export function receiptBodyHtml(d: ReceiptData, biz: ReceiptBiz, logoSrc: string | null): string {
-  const p = getBusinessProfile(biz.businessType);
+  const p = getBusinessProfile(biz.businessType, biz.businessCode);
   const name = biz.businessName || "";
-  const contact = contactSentence(biz, v => `<strong>${esc(v)}</strong>`);
-
+  
   const metaRow = (k: string, v: string, cls = "") =>
     `<div class="rc-row"><span class="rc-k">${esc(k)}</span><span class="rc-v ${cls}">${esc(v)}</span></div>`;
 
@@ -368,12 +387,11 @@ export function receiptBodyHtml(d: ReceiptData, biz: ReceiptBiz, logoSrc: string
   <div class="rc-div"></div>
   ${pay}
 
-  <div class="rc-div"></div>
+   <div class="rc-div"></div>
   <div class="rc-foot">
-    ${p.thanks}<br/><strong>${esc(name || "us")}</strong>
+    Thank you for shopping with us
     ${p.note ? `<div class="rc-note">${esc(p.note)}</div>` : ""}
-    ${contact ? `<div class="rc-loc">${contact}</div>` : ""}
-    <div class="rc-pw">Powered by <a href="https://qashup.co.ke">Qashup</a> · qashup.co.ke</div>
+    <div class="rc-pw">Powered by : <a href="https://qashup.co.ke">qashup.co.ke</a></div>
   </div>
 </div>`;
 }
@@ -395,7 +413,7 @@ export function receiptToPrintHtml(d: ReceiptData, biz: ReceiptBiz, logoDataUrl:
 // Plain text (WhatsApp "send as text" / clipboard)
 // ─────────────────────────────────────────────────────────────────────
 export function receiptToText(d: ReceiptData, biz: ReceiptBiz): string {
-  const p = getBusinessProfile(biz.businessType);
+  const p = getBusinessProfile(biz.businessType, biz.businessCode);
   const name = biz.businessName || "";
   const line = "─────────────────────";
   const out: string[] = [];
@@ -425,10 +443,9 @@ export function receiptToText(d: ReceiptData, biz: ReceiptBiz): string {
   for (const r of payRows(d)) out.push(`${r.label}: ${r.value}`);
   out.push("");
 
-  out.push(`${p.thanks} ${name || "us"} 🙏`);
+  out.push(`Thank you for shopping with us`);
   if (p.note) out.push(p.note);
-  const contact = contactSentence(biz);
-  if (contact) out.push(`📍 ${contact}`);
+ 
   out.push("");
   out.push("Powered by Qashup · qashup.co.ke");
   return out.join("\n");
@@ -459,7 +476,7 @@ export async function receiptToPdf(
   const red:    RGB = [220, 38, 38];
   const amber:  RGB = [180, 83, 9];
 
-  const p = getBusinessProfile(biz.businessType);
+  const p = getBusinessProfile(biz.businessType, biz.businessCode);
 
   const ensure = (need: number) => {
     if (y + need > PAGE_H - M) { doc.addPage(); y = M; }
@@ -534,8 +551,8 @@ export async function receiptToPdf(
   y += 2;
   if (biz.businessName) centered(biz.businessName, 16, "bold", dark, 6.5);
   if (p.tagline)        centered(p.tagline, 9, "normal", muted, 4.5);
-  if (biz.location)     centered(biz.location, 9, "normal", muted, 4.5);
-  if (biz.phone)        { y += 1; centered(biz.phone, 10, "bold", muted, 5); }
+  if (biz.location)     centered(biz.location, 9, "bold", dark, 4.5);
+  if (biz.phone)        { y += 1; centered(biz.phone, 10, "bold", dark, 5); }
   rule();
 
   // ── Meta ──
@@ -622,10 +639,9 @@ export async function receiptToPdf(
   rule();
 
   // ── Footer ──
-  centered(`${p.thanks} ${biz.businessName || "us"}`, 10, "italic", muted, 5);
+  centered(`Thank you for shopping with us`, 10, "italic", muted, 5);
   if (p.note) { y += 1; centered(p.note, 9, "normal", muted, 4.5); }
-  const contact = contactSentence(biz);
-  if (contact) { y += 2; centered(contact, 9.5, "bold", dark, 5); }
+ 
   y += 3;
   ensure(12);
   centered("Powered by Qashup", 8, "normal", [148, 163, 184], 4);

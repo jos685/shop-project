@@ -13,6 +13,7 @@ export function useSaleRefresh() {
       if (id && id !== shop.id) return;
       qc.invalidateQueries({ queryKey: ["pos-transactions"] });
       qc.invalidateQueries({ queryKey: ["pos-dashboard"] });
+      qc.invalidateQueries({ queryKey: ["pos-stock"] });
     };
     window.addEventListener("shop:new_sale", refresh);
     window.addEventListener("shop:stock_changed", refresh);

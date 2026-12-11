@@ -17,6 +17,7 @@
     "@sentry/react": "^11.10.0",
     "@supabase/supabase-js": "^2.99.3",
     "@tanstack/react-query": "^5.108.7",
+    "@tanstack/react-virtual": "^3.14.34",
     "antd": "^6.6.6",
     "html-to-image": "^1.11.13",
     "html5-qrcode": "^2.3.8",

@@ -4,7 +4,7 @@ import { useShopAuth } from "../context/ShopAuthContext";
 import { useTheme } from "../context/ThemeContext";
 import { useNetwork } from "../context/NetworkContext";
 import QrScanner from "../components/QrScanner";
-import { supabase, productImageUrl } from "../lib/supabase";
+import { supabase } from "../lib/supabase";
 import { useOwnerFeatures } from "../lib/ownerFeatures";
 import { enqueue } from "../lib/offlineQueue";
 import { sanitizeText, sanitizePhone, sanitizeAmount } from "../lib/sanitize";
@@ -23,6 +23,13 @@ import { useBusinessInfo } from "../lib/useBusinessInfo"
 import { usePinnedProducts } from "../lib/usePinnedProducts";
 import { PinContextMenu } from "../components/PinContextMenu";
 import { getBusinessProfile, resolveShopLocation, type ReceiptBiz } from "../lib/receipt"
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  mapStock, stockQueryOptions, staticQueryOptions, customQueryOptions,
+  patchCache, NO_COMMISSION, type LocalAgent,
+} from "../lib/posQueries";
+
 
 type Step         = "scan" | "verify" | "success";
 type PayMethod    = "cash" | "mpesa" | "split" | "credit";
@@ -181,12 +188,6 @@ function useWindowWidth() {
     return () => window.removeEventListener("resize", h);
   }, []);
   return w;
-}
-
-
-interface LocalAgent {
-  id: string; pin: string; active: boolean; agent_id: string;
-  name: string; agent_code: string; avatar: string;
 }
 
 
@@ -1935,8 +1936,6 @@ const getExpiryInfo = (dateStr: string | null | undefined) => {
   if (days <= 90) return { label: `${days}d left`, color: "#fbbf24", bg: "rgba(251,191,36,0.15)", border: "rgba(251,191,36,0.3)" };
   return null; // Safe
 };
-
-
   
 export default function PosScan() {
   
@@ -1945,9 +1944,45 @@ export default function PosScan() {
   const { isOnline, pendingCount, refreshPendingCount } = useNetwork();
   const navigate  = useNavigate();
   const width     = useWindowWidth();
-  const location  = useLocation();    
-  const [expiryTracking, setExpiryTracking] = useState(false);
+  const location  = useLocation();   
+  
+  // ── Data loading (React Query) ──
+const qc = useQueryClient();
+const cacheKey  = shop ? `pos_cache_${shop.id}` : null;
+const stockKey  = ["pos-stock",  shop?.id] as const;
+const customKey = ["pos-custom", shop?.id] as const;
 
+const stockQ  = useQuery(stockQueryOptions(shop?.id, cacheKey));
+const staticQ = useQuery(staticQueryOptions(shop, cacheKey));
+const customQ = useQuery(customQueryOptions(shop?.id, cacheKey));
+
+// Same names the rest of your page already uses
+const myProducts       = stockQ.data ?? [];
+const shopAgents       = staticQ.data?.agents ?? [];
+const commissionConfig = staticQ.data?.commission ?? NO_COMMISSION;
+const businessName     = staticQ.data?.bizName ?? "";
+const expiryTracking   = !!staticQ.data?.expiryTracking;
+const businessType     = staticQ.data?.businessType ?? null;
+const businessCode     = staticQ.data?.businessCode ?? null;
+const customItems      = customQ.data ?? [];
+
+const stockLoading    = stockQ.isPending;
+const stockRefreshing = stockQ.isFetching && stockQ.dataUpdatedAt === 0; // only the first check after opening
+
+// Local edits (pinning, offline sale deductions) update the cache directly
+const setMyProducts = useCallback(
+  (u: LocalAlloc[] | ((p: LocalAlloc[]) => LocalAlloc[])) => {
+    qc.setQueryData<LocalAlloc[]>(stockKey, prev =>
+      typeof u === "function" ? u(prev ?? []) : u
+    );
+  },
+  [qc, shop?.id]
+);
+
+const refreshProducts = useCallback(async () => {
+  await qc.invalidateQueries({ queryKey: stockKey });
+}, [qc, shop?.id]);
+ 
     // ── Draggable Cart Resizer ──
   const [cartWidth, setCartWidth] = useState(() => {
     const saved = localStorage.getItem("pos_cart_width");
@@ -2043,10 +2078,9 @@ const formatBackdate = (iso: string) => {
 
   // Business info (name, phone, logo) for the receipt header — cache-first
   const businessInfo = useBusinessInfo(shop);
-  const [businessType, setBusinessType] = useState<string | null>(null);
   const receiptBiz: ReceiptBiz = useMemo(
-    () => ({ ...businessInfo, businessType, location: resolveShopLocation(shop) }),
-    [businessInfo, businessType, shop]
+    () => ({ ...businessInfo, businessType, businessCode, location: resolveShopLocation(shop) }),
+    [businessInfo, businessType, businessCode, shop]
   );
 
 
@@ -2067,11 +2101,8 @@ const formatBackdate = (iso: string) => {
   const [cameraActive,   setCameraActive]   = useState(true);
   const [badgeActive,    setBadgeActive]    = useState(false);
   const [searchQuery,    setSearchQuery]    = useState("");
-  const [myProducts,     setMyProducts]     = useState<LocalAlloc[]>([]);
+  
 
-
-
-  const [customItems, setCustomItems] = useState<CustomItem[]>([]);
   const [unlistedOpen, setUnlistedOpen] = useState(false);
 
   const [editingUnlistedKey, setEditingUnlistedKey] = useState<string | null>(null);
@@ -2115,7 +2146,7 @@ const editUnlistedItem = (key: string) => {
   const [amountReceived, setAmountReceived] = useState("");
 
   // agent / verify
-  const [shopAgents,    setShopAgents]    = useState<LocalAgent[]>([]);
+  
   const [selectedAgent, setSelectedAgent] = useState<LocalAgent | null>(null);
   const [pin,           setPin]           = useState("");
   const [pinError,      setPinError]      = useState("");
@@ -2278,15 +2309,8 @@ useEffect(() => {
   const [savedBatchRef, setSavedBatchRef] = useState("");
   const [wasQueued,    setWasQueued]    = useState(false);
   const [saleTimestamp, setSaleTimestamp] = useState("");
-  const [commissionConfig, setCommissionConfig] = useState<{ enabled: boolean; rate: number }>({ enabled: false, rate: 0 });
-  const [businessName,  setBusinessName]  = useState("");
   const [receiptStatus, setReceiptStatus] = useState<"idle" | "sending" | "sent" | "failed">("idle");
 
-    // Stock loading state — drives the skeleton on first load and the
-  // "Refreshing" pill on background re-fetches.
-  const [stockLoading,   setStockLoading]   = useState(true);
-  const [stockRefreshing, setStockRefreshing] = useState(false);
-  const firstStockFetchDone = useRef(false);
 
   // Context menu state
   const [ctxMenu, setCtxMenu] = useState<{
@@ -2297,7 +2321,6 @@ useEffect(() => {
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressFired = useRef(false);
 
-  const cacheKey = shop ? `pos_cache_${shop.id}` : null;
     
   const { pinProduct, unpinProduct, pinBusy, pinnedCount, MAX_PINS } =
   usePinnedProducts(
@@ -2318,142 +2341,6 @@ useEffect(() => {
   // ── fetch agents + stock ──────────────────────────────────────────────
   // Cache keys — scoped per shop so different shops don't share data.
   
-
-  // Load from cache first so the UI is immediately populated when offline.
-   // Load from cache first so the UI is immediately populated when offline.
-  // If the cache has products, we can drop the skeleton right away —
-  // the network fetch will quietly refresh in the background.
-  useEffect(() => {
-    if (!cacheKey) {
-      // No shop yet — leave the skeleton up, but it'll resolve quickly.
-      return;
-    }
-    try {
-      const raw = localStorage.getItem(cacheKey);
-      if (!raw) return; // no cache → keep skeleton, network fetch will resolve it
-      const { agents, products, commission, bizName, customItems: cachedCustom, businessType: cachedType } = JSON.parse(raw);
-      if (agents)        setShopAgents(agents);
-      if (products) {
-        setMyProducts(products);
-        // Cache hit with actual products — kill the skeleton immediately
-        if (Array.isArray(products) && products.length > 0) {
-          setStockLoading(false);
-          firstStockFetchDone.current = true;
-        }
-      }
-      if (commission)    setCommissionConfig(commission);
-      if (bizName)       setBusinessName(bizName);
-      if (cachedCustom)  setCustomItems(cachedCustom);
-      if (cachedType)    setBusinessType(cachedType);
-    } catch {
-      // Corrupted cache — network fetch will overwrite it.
-    }
-  }, [cacheKey]);
-
-    // Network fetch — skipped entirely when offline so we don't clobber the cache with empty data.
-  useEffect(() => {
-    if (!shop || !isOnline) return;
-
-    // If this isn't the first fetch (cache already gave us products), show
-    // the "Refreshing" pill instead of the skeleton.
-    if (firstStockFetchDone.current) setStockRefreshing(true);
-
-    (async () => {
-      try {
-      const [agentsRes, allocsRes, commRes, profileRes, customRes] = await Promise.all([
-        supabase.from("shop_agents")
-          .select("id, pin, active, agent_id, agent_name, agent_code, agent_avatar")
-          .eq("shop_id", shop.id).eq("active", true),
-        supabase.from("shop_allocations")
-          .select("id, allocated, remaining, product_id, product_name, product_sku, product_price, product_unit, pin_rank")
-          .eq("shop_id", shop.id),
-        supabase.rpc("get_shop_commission", { p_owner_id: shop.owner_id }),
-        supabase.from("profiles").select("business_name, enable_expiry_tracking, business_type").eq("id", shop.owner_id).single(), 
-        supabase.from("shop_custom_items")
-        .select("id, shop_id, name, unit, default_price, category, active")
-        .eq("shop_id", shop.id).eq("active", true)
-        .order("name"),
-      ]);
-
-      // Bail out if any primary fetch failed — don't overwrite good cached data with nothing.
-      if (agentsRes.error || allocsRes.error) return;
-
-      const commission = (commRes.data as any)?.[0] ?? { enabled: false, rate: 0 };
-      const bizName    = (profileRes.data as any)?.business_name ?? shop.name;
-      setExpiryTracking(!!(profileRes.data as any)?.enable_expiry_tracking);
-      const bizType = (profileRes.data as any)?.business_type ?? null;
-      setBusinessType(bizType);
-
-      const agents = (agentsRes.data || []).map((r: any) => ({
-        id: r.id, pin: r.pin, active: r.active, agent_id: r.agent_id,
-        name: r.agent_name ?? "Agent", agent_code: r.agent_code ?? "", avatar: r.agent_avatar ?? "",
-      }));
-
-      const productIds = (allocsRes.data || []).map((a: any) => a.product_id).filter(Boolean);
-      let productsMap: Record<string, any> = {};
-      if (productIds.length > 0) {
-        const { data: prodsData } = await supabase
-          .from("products").select("id, name, sku, price, unit, image_url, batch_label, expiry_date, attributes").in("id", productIds); 
-        for (const p of prodsData || []) productsMap[p.id] = p;
-      }
-
-      const allProducts = (allocsRes.data || [])
-        .filter((a: any) => !!a.product_id)
-        .map((a: any) => {
-          const p = productsMap[a.product_id] || {};
-          return {
-            id: a.id, allocated: a.allocated,
-            remaining: Math.max(0, a.remaining ?? 0),
-            product_id: a.product_id,
-            pin_rank: a.pin_rank ?? null,
-            product: {
-              id:    a.product_id,
-              name:  p.name  || a.product_name  || "—",
-              sku:   p.sku   || a.product_sku   || "",
-              price: Number(p.price ?? a.product_price ?? 0),
-              unit:  p.unit  || a.product_unit  || "",
-              image_url: p.image_url ? productImageUrl(p.image_url) : null,
-              batch_label: p.batch_label || null,  
-              expiry_date: p.expiry_date || null, 
-              attributes: p.attributes || null,
-              
-            },
-          };
-        });
-
-      // Show all
-      const products = allProducts;
-
-      setCommissionConfig(commission);
-      setBusinessName(bizName);
-      const cItems = (customRes.data ?? []) as CustomItem[];
-      setCustomItems(cItems);
-      setShopAgents(agents);
-      setMyProducts(products);
-
-      // Persist to cache so the next offline session has fresh data.
-      if (cacheKey) {
-        try {
-          localStorage.setItem(cacheKey, JSON.stringify({
-            agents, products, commission, bizName, customItems: cItems, businessType: bizType,
-          }));
-        } catch {}
-      }
-      
-    
-            // Full stock cache (all items including 0-remaining) for the stock info page
-      if (shop?.id) {
-        try { localStorage.setItem(`pos_stock_full_${shop.id}`, JSON.stringify({ items: allProducts, cachedAt: Date.now() })); } catch {}
-      }
-      } catch (err) {
-        console.warn("stock fetch failed:", err);
-      } finally {
-        setStockLoading(false);
-        setStockRefreshing(false);
-        firstStockFetchDone.current = true;
-      }
-    })();
-  }, [shop, isOnline, cacheKey]);
 
   // ── customer contacts: load from cache then Supabase ─────────────────
   useEffect(() => {
@@ -2482,48 +2369,32 @@ useEffect(() => {
       });
   }, [shop, isOnline, customersKey]);
 
-  
   const saveCustomItem = useCallback(async (
-    name: string, unit: string, price: number
-  ): Promise<CustomItem | null> => {
-    if (!shop) return null;
-    const trimmed = name.trim();
-    if (!trimmed) return null;
-  
-    // Try to find an existing match first
-    const existing = customItems.find(
-      c => c.name.toLowerCase() === trimmed.toLowerCase()
-    );
-    if (existing) return existing;
-  
-    const { data, error } = await supabase.rpc("insert_shop_custom_item", {
-      p_shop_id: shop.id,
-      p_owner_id: shop.owner_id,
-      p_name: trimmed,
-      p_unit: unit || "pc",
-      p_price: price || 0
-    }).select().single(); 
-  
-    if (error || !data) {
-      console.warn("saveCustomItem failed:", error?.message);
-      return null;
-    }
-  
-    const created = data as CustomItem;
-    setCustomItems(prev => [...prev, created].sort((a, b) => a.name.localeCompare(b.name)));
-  
-    // Persist to cache
-    if (cacheKey) {
-      try {
-        const raw = localStorage.getItem(cacheKey);
-        const existingCache = raw ? JSON.parse(raw) : {};
-        const next = [...(existingCache.customItems ?? []), created]
-          .sort((a, b) => a.name.localeCompare(b.name));
-        localStorage.setItem(cacheKey, JSON.stringify({ ...existingCache, customItems: next }));
-      } catch {}
-    }
-    return created;
-  }, [shop, customItems, cacheKey]);
+  name: string, unit: string, price: number
+): Promise<CustomItem | null> => {
+  if (!shop) return null;
+  const trimmed = name.trim();
+  if (!trimmed) return null;
+
+  const existing = customItems.find(c => c.name.toLowerCase() === trimmed.toLowerCase());
+  if (existing) return existing;
+
+  const { data, error } = await supabase.rpc("insert_shop_custom_item", {
+    p_shop_id: shop.id, p_owner_id: shop.owner_id,
+    p_name: trimmed, p_unit: unit || "pc", p_price: price || 0,
+  }).select().single();
+
+  if (error || !data) {
+    console.warn("saveCustomItem failed:", error?.message);
+    return null;
+  }
+
+  const created = data as CustomItem;
+  const next = [...customItems, created].sort((a, b) => a.name.localeCompare(b.name));
+  qc.setQueryData<CustomItem[]>(customKey, next);
+  patchCache(cacheKey, { customItems: next });
+  return created;
+}, [shop, customItems, cacheKey, qc]);
 
   const saveCustomer = useCallback(async (name: string, phone: string) => {
     if (!shop || !name.trim() || !phone.trim()) return;
@@ -2556,114 +2427,23 @@ useEffect(() => {
     }
   }, [shop, savedCustomers, customersKey]);
 
-  // Re-fetch the shop's allocation list from the DB and sync both the UI
-// state and the localStorage cache. Called after failures and on focus.
-const refreshProducts = useCallback(async () => {
-  if (!shop || !isOnline) return;
-  setStockRefreshing(true);
-  try {
-    const { data: allocsData, error } = await supabase
-      .from("shop_allocations")
-      .select("id, allocated, remaining, product_id, product_name, product_sku, product_price, product_unit, pin_rank")
-      .eq("shop_id", shop.id);
-
-    if (error) {
-      console.warn("refreshProducts fetch failed:", error.message);
-      return;
-    }
-
-    const productIds = (allocsData || []).map((a: any) => a.product_id).filter(Boolean);
-    let productsMap: Record<string, any> = {};
-    if (productIds.length > 0) {
-      const { data: prodsData } = await supabase
-        .from("products")
-        .select("id, name, sku, price, unit, image_url, attributes")
-        .in("id", productIds);
-      for (const p of prodsData || []) productsMap[p.id] = p;
-    }
-
-    const allProducts = (allocsData || [])
-      .filter((a: any) => !!a.product_id)
-      .map((a: any) => {
-        const p = productsMap[a.product_id] || {};
-        return {
-          id: a.id,
-          allocated: a.allocated,
-          remaining: Math.max(0, a.remaining ?? 0),
-          product_id: a.product_id,
-          pin_rank: a.pin_rank ?? null,
-          product: {
-            id:    a.product_id,
-            name:  p.name  || a.product_name  || "—",
-            sku:   p.sku   || a.product_sku   || "",
-            price: Number(p.price ?? a.product_price ?? 0),
-            unit:  p.unit  || a.product_unit  || "",
-            image_url: p.image_url ? productImageUrl(p.image_url) : null,
-            attributes: p.attributes || null,
-            batch_label: p.batch_label || null,  
-            expiry_date: p.expiry_date || null, 
-          },
-        };
-      });
-
-    const products = allProducts;
-      setMyProducts(products);
-
-    if (cacheKey) {
-      try {
-        const raw = localStorage.getItem(cacheKey);
-        const existing = raw ? JSON.parse(raw) : {};
-        localStorage.setItem(cacheKey, JSON.stringify({ ...existing, products }));
-      } catch {}
-    }
-    if (shop?.id) {
-      try {
-        localStorage.setItem(
-          `pos_stock_full_${shop.id}`,
-          JSON.stringify({ items: allProducts, cachedAt: Date.now() })
-        );
-      } catch {}
-    }
-    } catch (err) {
-    console.warn("refreshProducts error:", err);
-  } finally {
-    setStockLoading(false);
-    setStockRefreshing(false);
-    firstStockFetchDone.current = true;
-  }
-}, [shop, isOnline, cacheKey]);
 
 
-  // ── product lookup ────────────────────────────────────────────────────
-  const fetchAllocationBySku = useCallback(async (sku: string): Promise<LocalAlloc | null> => {
-    if (!shop) return null;
-    const inMem = myProducts.find(a => a.product.sku.toUpperCase() === sku.toUpperCase());
-    if (inMem) return inMem;
-    if (!isOnline) return null;
+const fetchAllocationBySku = useCallback(async (sku: string): Promise<LocalAlloc | null> => {
+  if (!shop) return null;
+  const target = sku.trim().toUpperCase();
 
-    const { data } = await supabase.from("shop_allocations")
-      .select("id, allocated, remaining, product_id, product_name, product_sku, product_price, product_unit, pin_rank")
-      .eq("shop_id", shop.id).eq("product_sku", sku.trim().toUpperCase()).single();
+  // 1) Already on screen? Use it.
+  const inMem = myProducts.find(a => a.product.sku.toUpperCase() === target);
+  if (inMem) return inMem;
+  if (!isOnline) return null;
 
-    if (!data?.product_id) return null;
-    const { data: prod } = await supabase
-      .from("products").select("id, name, sku, price, unit, image_url, attributes").eq("id", data.product_id).single();
-    return {
-      id: data.id, allocated: data.allocated,
-      remaining: Math.max(0, data.remaining ?? 0),
-      product_id: data.product_id,
-      pin_rank: null,
-      product: {
-        id:    data.product_id,
-        name:  prod?.name  || data.product_name  || "—",
-        sku:   prod?.sku   || data.product_sku   || "",
-        price: Number(prod?.price ?? data.product_price ?? 0),
-        unit:  prod?.unit  || data.product_unit  || "",
-        image_url: prod?.image_url ? productImageUrl(prod.image_url) : null,
-        attributes: prod?.attributes || null,
-      },
-    };
-  }, [shop, myProducts]);
+  // 2) Not in memory: ask the database through the same RPC the page uses
+  const { data, error } = await supabase.rpc("get_shop_stock_full", { p_shop_id: shop.id });
+  if (error || !data) return null;
+
+  return mapStock(data as any[]).find(a => a.product.sku.toUpperCase() === target) ?? null;
+}, [shop, isOnline, myProducts]);
 
   const editItem = (key: string) => {
     const item = cart.find(i => i.key === key);
@@ -2753,6 +2533,40 @@ const filteredProducts = useMemo(() => {
   if (!q) return base;
   return base.filter(a => fuzzyMatch(q, a.product.name) || fuzzyMatch(q, a.product.sku));
 }, [myProducts, deferredQuery]);
+
+// ── Virtualized grid ──
+const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+const [gridW, setGridW] = useState(0);
+
+useEffect(() => {
+  if (!scrollEl) return;
+  const ro = new ResizeObserver(([e]) => setGridW(e.contentRect.width));
+  ro.observe(scrollEl);
+  setGridW(scrollEl.clientWidth);
+  return () => ro.disconnect();
+}, [scrollEl]);
+
+// Same column count your old CSS (auto-fill, minmax(280px, 1fr)) produced
+const cols = isDesktop ? Math.max(1, Math.floor((gridW + 8) / (280 + 8))) : 1;
+
+const productRows = useMemo(() => {
+  const rows: LocalAlloc[][] = [];
+  for (let i = 0; i < filteredProducts.length; i += cols) {
+    rows.push(filteredProducts.slice(i, i + cols));
+  }
+  return rows;
+}, [filteredProducts, cols]);
+
+const rowVirtualizer = useVirtualizer({
+  count: productRows.length,
+  getScrollElement: () => scrollEl,
+  estimateSize: () => 68,
+  overscan: 6,
+  getItemKey: i => productRows[i]?.[0]?.id ?? i,
+});
+
+// New search = start from the top
+useEffect(() => { rowVirtualizer.scrollToOffset(0); }, [deferredQuery]);
 
 // If the user typed a value that exactly matches a SKU, pin it as a quick-add.
 const exactSkuMatch = useMemo(() => {
@@ -3085,6 +2899,8 @@ useEffect(() => {
         grandTotal,
         saleDiscount,
         netTotal,
+        shippingFee: Number(shippingFee) || 0,
+        backdateISO: backdateISO?.trim(),
       });
 
       // Deduct stock locally so agents can't oversell during offline mode.
@@ -3294,6 +3110,7 @@ useEffect(() => {
       setProcessing(false);
       setSaleTimestamp(new Date().toLocaleString("en-KE", { dateStyle: "medium", timeStyle: "short" }));
       setAuthOpen(false);
+      window.dispatchEvent(new CustomEvent("shop:new_sale", { detail: { shopId: shop?.id } }));
       setStep("success");
       recordOutsourced(verifiedAgent, outsourcedRef);
       
@@ -3649,21 +3466,6 @@ const handleDesktopCharge = useCallback(() => {
       window.addEventListener("keydown", onKey);
       return () => window.removeEventListener("keydown", onKey);
     });
-
-    useEffect(() => {
-      if (!shop || !isOnline) return;
-      const onFocus = async () => {
-        const { data } = await supabase
-          .from("shop_custom_items")
-          .select("id, shop_id, name, unit, default_price, category, active")
-          .eq("shop_id", shop.id).eq("active", true)
-          .order("name");
-        if (data) setCustomItems(data as CustomItem[]);
-      };
-      window.addEventListener("focus", onFocus);
-      return () => window.removeEventListener("focus", onFocus);
-    }, [shop, isOnline]);
-
 
     const handleReset = () => {
       setStep("scan"); setMode("manual"); setSearchQuery("");
@@ -4176,19 +3978,30 @@ const renderScanStep = () => (
               </div>
             )}
 
-            <div style={{
+            <div
+             ref={setScrollEl}
+             style={{
                   ...(isDesktop ? { flex: 1, minHeight: 0 } : { maxHeight: isMobile ? "52vh" : 520 }),
                   overflowY: "auto", overflowX: "hidden", paddingRight: 2,
                   WebkitOverflowScrolling: "touch",
                   paddingBottom: isDesktop ? 24 : (step === "scan" && cart.length > 0 && !payOpen && !addingProduct ? 80 : 12),
                 }}>
-              <div style={{ 
-                display: "grid", 
-                gridTemplateColumns: isDesktop ? "repeat(auto-fill, minmax(280px, 1fr))" : "1fr", 
-                gap: 8 
-              }}>
-
-                {filteredProducts.map(alloc => {
+              <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative", width: "100%" }}>
+    {rowVirtualizer.getVirtualItems().map(vRow => (
+      <div
+        key={vRow.key}
+        data-index={vRow.index}
+        ref={rowVirtualizer.measureElement}
+        style={{
+          position: "absolute", top: 0, left: 0, width: "100%",
+          transform: `translateY(${vRow.start}px)`,
+          display: "grid",
+          gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+          gap: 8,
+          paddingBottom: 8,
+        }}
+      >
+        {productRows[vRow.index]?.map(alloc => {
   const isOOS      = alloc.remaining <= 0;
   const sc         = alloc.remaining <= 3 ? "#f87171" : alloc.remaining <= 10 ? "#fbbf24" : "#34d399";
   const pct        = alloc.allocated > 0 ? Math.round((alloc.remaining / alloc.allocated) * 100) : 0;
@@ -4290,11 +4103,13 @@ const renderScanStep = () => (
         )}
       </div>
     </button>
-  );
-})}
-              </div>
-            </div>
-          </div>
+           );
+        })}
+      </div>        
+    ))}               
+  </div>             
+</div>             
+</div>              
         )}
       </div>
     )}

@@ -8,7 +8,7 @@ import PosDashboard        from "./pages/PosDashboard";
 import PosScan             from "./pages/PosScan";
 import PosShopInfo         from "./pages/PosShopInfo";
 import PosTransactionsPage from "./pages/PosTransactionsPage";
-import PosRequests         from "./pages/PosRequests";
+import PosRequests         from "./pages/PosRequests"; //TESTING THE NEW REQUEST PAGE
 import BottomNav           from "./components/BottomNav";
 import TopNav             from "./components/TopNav";
 import ShopSubscriptionGuard from "./components/ShopSubscriptionGuard";

@@ -1,645 +1,37 @@
 // pages/PosRequests.tsx
 // Requests, Expenses and Credit tabs for shop agents
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { useTheme } from "../context/ThemeContext";
 import { useShopAuth } from "../context/ShopAuthContext";
 import { useNetwork } from "../context/NetworkContext";
 import { supabase } from "../lib/supabase";
-import { sanitizeInteger, sanitizeText, sanitizeAmount, sanitizeCode } from "../lib/sanitize";
-import { enqueueRequest, enqueueExpense, getMiscQueue, type QueuedRequest, type QueuedExpense } from "../lib/offlineQueue";
+import { sanitizeText, sanitizeAmount, sanitizeCode } from "../lib/sanitize";
 import { normalizeCustomerKey, logCreditReminder } from "../lib/creditReminders";
 import PosOutsourced from "./PosOutsourced";
+import PinModal from "../features/activity/shared/PinModal"
+import AgentList from "../features/activity/shared/AgentList"
+import { usePinLockout } from "../features/activity/shared/usePinLockout"
+import type { ShopAgent } from "../features/activity/shared/types";
+import { useActivityCounts } from "../features/activity/useActivityCounts";
+import { useMiscQueue } from "../features/activity/shared/useMiscQueue";
+import RequestsTab from "../features/activity/requests/RequestsTab";
+import ExpensesTab from "../features/activity/expenses/ExpensesTab";
 
 
-// Signed net position for a single sale.
-//   > 0 → customer still owes the shop
-//   < 0 → shop owes the customer (over-paid after returns/refunds)
-//
-// This is THE formula. Every "balance" in the credit UI must come from here.
-function getSaleNet(sale: CreditSale, returns: TransactionReturn[]): number {
-  const totalReturnValue = returns.reduce(
-    (s, r) => s + Number(r.quantity_returned) * Number(r.unit_price), 0);
-
-  const totalRefunded = returns.reduce((s, r) => {
-    const split =
-      Number(r.refund_cash_amount  || 0) +
-      Number(r.refund_mpesa_amount || 0);
-    // Prefer the split (needed for cash-vs-M-Pesa reporting);
-    // fall back to the aggregate when the split wasn't recorded.
-    const refund = split > 0 ? split : Number(r.amount_refunded || 0);
-    return s + refund;
-  }, 0);
-
-  return (sale.amount - totalReturnValue) - (sale.amount_paid - totalRefunded);
-}
-
-const owedByCustomer = (sale: CreditSale, returns: TransactionReturn[]) =>
-  Math.max(0, getSaleNet(sale, returns));
-
-const owedByShop = (sale: CreditSale, returns: TransactionReturn[]) =>
-  Math.max(0, -getSaleNet(sale, returns));
-
-// ── Running balance timeline ─────────────────────────────────────────
-// Walks payments AND returns in strict chronological order, so the
-// "Bal:" figure on each row reflects the TRUE balance right after that
-// event — matching what owedByCustomer / owedByShop would say at that
-// moment in time.
-//
-// A return reduces the balance by the value of goods returned PLUS any
-// refund handed back (because the refund is money that left the till
-// without reducing debt — the return value and refund are two halves
-// of the same transaction and we account for both).
-//
-// Returns a Map keyed by payment.id → balance after that payment.
-export interface BalanceEvent {
-  id: string;
-  kind: "payment" | "return";
-  amount: number;       // net effect on the balance (positive reduces debt)
-  created_at: string;
-}
-
-function buildBalanceTimeline(
-  startingBalance: number,
-  payments: CreditPayment[],
-  returns: TransactionReturn[],
-): {
-  afterPayment: Map<string, number>;
-  afterReturn: Map<string, number>;
-} {
-  const events: BalanceEvent[] = [
-    ...payments.map(p => ({
-      id: p.id,
-      kind: "payment" as const,
-      amount: Number(p.amount) || 0,
-      created_at: p.created_at,
-    })),
-    ...returns.map(r => {
-      const returnValue = Number(r.quantity_returned) * Number(r.unit_price);
-      const refundSplit =
-        Number(r.refund_cash_amount || 0) + Number(r.refund_mpesa_amount || 0);
-      const refund = refundSplit > 0 ? refundSplit : Number(r.amount_refunded || 0);
-      // Net effect on balance: return value reduces debt, refund puts
-      // money back in the customer's pocket without reducing the sale,
-      // so it cancels part of the return's effect.
-      return {
-        id: r.id,
-        kind: "return" as const,
-        amount: Math.max(0, returnValue - refund),
-        created_at: r.created_at,
-      };
-    }),
-  ].sort((a, b) =>
-    new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
-  );
-
-  const afterPayment = new Map<string, number>();
-  const afterReturn = new Map<string, number>();
-  let running = startingBalance;
-
-  for (const ev of events) {
-    running = Math.max(0, running - ev.amount);
-    if (ev.kind === "payment") afterPayment.set(ev.id, running);
-    else afterReturn.set(ev.id, running);
-  }
-
-  return { afterPayment, afterReturn };
-}
-
-
-const fmt = (n: number) => `KSh ${n.toLocaleString()}`;
-
-const todayLocal = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-};
-
-function expenseBucketize(expenses: Expense[], range: ChartRange): { label: string; value: number }[] {
-  const { start, end } = getChartRangeBounds(range);
-  const rows = expenses
-    .map(e => ({ e, d: new Date((e as any).expense_date || e.created_at) }))
-    .filter(x => inRange(x.d, start, end));
-
-  if (range === "today") {
-    const buckets = Array.from({ length: 8 }, (_, i) => ({ label: `${String(i * 3).padStart(2, "0")}h`, value: 0 }));
-    for (const { e } of rows) {
-      const h = new Date(e.created_at).getHours();
-      buckets[Math.floor(h / 3)].value += e.amount;
-    }
-    return buckets;
-  }
-  if (range === "week") {
-    const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const buckets = names.map(n => ({ label: n, value: 0 }));
-    for (const { d, e } of rows) buckets[d.getDay()].value += e.amount;
-    return buckets;
-  }
-  if (range === "month") {
-    const now = new Date();
-    const days = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-    const buckets = Array.from({ length: days }, (_, i) => ({ label: String(i + 1), value: 0 }));
-    for (const { d, e } of rows) buckets[d.getDate() - 1].value += e.amount;
-    return buckets;
-  }
-  if (range === "year") {
-    const names = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-    const buckets = names.map(n => ({ label: n, value: 0 }));
-    for (const { d, e } of rows) buckets[d.getMonth()].value += e.amount;
-    return buckets;
-  }
-  // all time
-  if (rows.length === 0) return [];
-  const minT = Math.min(...rows.map(r => r.d.getTime()));
-  const minD = new Date(minT);
-  const cursor = new Date(minD.getFullYear(), minD.getMonth(), 1);
-  const buckets: { label: string; value: number }[] = [];
-  const now = new Date();
-  while (cursor <= now) {
-    buckets.push({ label: cursor.toLocaleDateString("en-KE", { month: "short", year: "2-digit" }), value: 0 });
-    cursor.setMonth(cursor.getMonth() + 1);
-  }
-  for (const { d, e } of rows) {
-    const idx = (d.getFullYear() - minD.getFullYear()) * 12 + (d.getMonth() - minD.getMonth());
-    if (idx >= 0 && idx < buckets.length) buckets[idx].value += e.amount;
-  }
-  return buckets;
-}
-
-function creditPaymentBuckets(
-  sales: CreditSale[],
-  paymentsBySale: Record<string, CreditPayment[]>,
-  range: ChartRange,
-): { label: string; cash: number; mpesa: number }[] {
-  const { start, end } = getChartRangeBounds(range);
-  const rows = sales
-    .flatMap(s => paymentsBySale[s.id] || [])
-    .map(p => ({ p, d: new Date(p.created_at) }))
-    .filter(x => inRange(x.d, start, end));
-
-  const push = (arr: { label: string; cash: number; mpesa: number }[], idx: number, p: CreditPayment) => {
-    if (idx < 0 || idx >= arr.length) return;
-    // Match existing payment-history display: "cash" → cash, everything else → mpesa.
-    if (p.payment_method === "cash") arr[idx].cash += Number(p.amount);
-    else arr[idx].mpesa += Number(p.amount);
-  };
-
-  if (range === "today") {
-    const buckets = Array.from({ length: 8 }, (_, i) => ({ label: `${String(i * 3).padStart(2, "0")}h`, cash: 0, mpesa: 0 }));
-    for (const { p, d } of rows) push(buckets, Math.floor(d.getHours() / 3), p);
-    return buckets;
-  }
-  if (range === "week") {
-    const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const buckets = names.map(n => ({ label: n, cash: 0, mpesa: 0 }));
-    for (const { p, d } of rows) push(buckets, d.getDay(), p);
-    return buckets;
-  }
-  if (range === "month") {
-    const now = new Date();
-    const days = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-    const buckets = Array.from({ length: days }, (_, i) => ({ label: String(i + 1), cash: 0, mpesa: 0 }));
-    for (const { p, d } of rows) push(buckets, d.getDate() - 1, p);
-    return buckets;
-  }
-  if (range === "year") {
-    const names = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-    const buckets = names.map(n => ({ label: n, cash: 0, mpesa: 0 }));
-    for (const { p, d } of rows) push(buckets, d.getMonth(), p);
-    return buckets;
-  }
-  // all time
-  if (rows.length === 0) return [];
-  const minT = Math.min(...rows.map(r => r.d.getTime()));
-  const minD = new Date(minT);
-  const cursor = new Date(minD.getFullYear(), minD.getMonth(), 1);
-  const buckets: { label: string; cash: number; mpesa: number }[] = [];
-  const now = new Date();
-  while (cursor <= now) {
-    buckets.push({ label: cursor.toLocaleDateString("en-KE", { month: "short", year: "2-digit" }), cash: 0, mpesa: 0 });
-    cursor.setMonth(cursor.getMonth() + 1);
-  }
-  for (const { p, d } of rows) {
-    const idx = (d.getFullYear() - minD.getFullYear()) * 12 + (d.getMonth() - minD.getMonth());
-    push(buckets, idx, p);
-  }
-  return buckets;
-}
-
-// ─── Chart primitives (hand-rolled SVG) ──────────────────────────────
-
-type ChartRange = "today" | "week" | "month" | "year" | "all";
-
-function getChartRangeBounds(range: ChartRange): { start: Date | null; end: Date | null } {
-  const now = new Date();
-  const end = new Date(now); end.setHours(23, 59, 59, 999);
-  let start: Date | null = null;
-  if (range === "today")      { start = new Date(now); start.setHours(0,0,0,0); }
-  else if (range === "week")  { start = new Date(now); start.setDate(now.getDate() - now.getDay()); start.setHours(0,0,0,0); }
-  else if (range === "month") { start = new Date(now.getFullYear(), now.getMonth(), 1); }
-  else if (range === "year")  { start = new Date(now.getFullYear(), 0, 1); }
-  return { start, end: range === "all" ? null : end };
-}
-const inRange = (d: Date, s: Date | null, e: Date | null) =>
-  (!s || d >= s) && (!e || d <= e);
-
-interface ChartSlice { label: string; value: number; color: string }
-
-function ChartCard({ title, sub, theme, children }: {
-  title: string; sub?: string; theme: any; children: React.ReactNode;
-}) {
-  return (
-    <div style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 14, padding: "14px 16px" }}>
-      <div style={{ marginBottom: 12 }}>
-        <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.07em", fontWeight: 700 }}>{title}</div>
-        {sub && <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 2, opacity: 0.7 }}>{sub}</div>}
-      </div>
-      {children}
-    </div>
-  );
-}
-
-function ChartDonut({ slices, size = 168, thickness = 24, centerLabel, centerSub, theme }: {
-  slices: ChartSlice[]; size?: number; thickness?: number;
-  centerLabel?: string; centerSub?: string; theme: any;
-}) {
-  const total = slices.reduce((s, x) => s + x.value, 0);
-  if (total <= 0) {
-    return <div style={{ textAlign: "center", padding: "28px 0", color: theme.text.muted, fontFamily: theme.font.mono, fontSize: 11 }}>No data in this period</div>;
-  }
-  const r = (size - thickness) / 2;
-  const c = size / 2;
-  const circ = 2 * Math.PI * r;
-  let acc = 0;
-  return (
-    <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} style={{ display: "block", margin: "0 auto" }}>
-      <circle cx={c} cy={c} r={r} fill="none" stroke={theme.border.default} strokeWidth={thickness} />
-      {slices.map((s, i) => {
-        if (s.value <= 0) return null;
-        const dash = circ * (s.value / total);
-        const el = (
-          <circle key={i} cx={c} cy={c} r={r} fill="none" stroke={s.color} strokeWidth={thickness}
-            strokeDasharray={`${dash} ${circ - dash}`} strokeDashoffset={-acc}
-            transform={`rotate(-90 ${c} ${c})`} />
-        );
-        acc += dash;
-        return el;
-      })}
-      {centerLabel && (
-        <text x={c} y={c - 2} textAnchor="middle"
-          style={{ fontFamily: "DM Mono, monospace", fontSize: 14, fontWeight: 800, fill: theme.text.primary }}>{centerLabel}</text>
-      )}
-      {centerSub && (
-        <text x={c} y={c + 14} textAnchor="middle"
-          style={{ fontFamily: "DM Mono, monospace", fontSize: 9, fill: theme.text.muted }}>{centerSub}</text>
-      )}
-    </svg>
-  );
-}
-
-function ChartLegend({ slices, format, theme }: { slices: ChartSlice[]; format: (n: number) => string; theme: any }) {
-  const total = slices.reduce((s, x) => s + x.value, 0);
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 12 }}>
-      {slices.map((s, i) => {
-        const pct = total > 0 ? Math.round((s.value / total) * 100) : 0;
-        return (
-          <div key={i} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <div style={{ width: 10, height: 10, borderRadius: 3, background: s.color, flexShrink: 0 }} />
-            <div style={{ flex: 1, fontSize: 11, fontFamily: theme.font.mono, color: theme.text.secondary }}>{s.label}</div>
-            <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.primary, fontWeight: 700 }}>{format(s.value)}</div>
-            <div style={{ fontSize: 9, fontFamily: theme.font.mono, color: theme.text.muted, minWidth: 32, textAlign: "right" }}>{pct}%</div>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function ChartBarsH({ items, format, theme }: {
-  items: { label: string; value: number; color: string; sub?: string }[];
-  format: (n: number) => string; theme: any;
-}) {
-  if (items.length === 0) {
-    return <div style={{ textAlign: "center", padding: "28px 0", color: theme.text.muted, fontFamily: theme.font.mono, fontSize: 11 }}>No data in this period</div>;
-  }
-  const max = Math.max(...items.map(i => i.value), 1);
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      {items.map((it, i) => (
-        <div key={i}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-            <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.primary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0, flex: 1 }}>
-              {it.label}{it.sub && <span style={{ color: theme.text.muted, marginLeft: 6 }}>· {it.sub}</span>}
-            </div>
-            <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: it.color, fontWeight: 700, flexShrink: 0, marginLeft: 8 }}>{format(it.value)}</div>
-          </div>
-          <div style={{ width: "100%", height: 6, borderRadius: 3, background: "rgba(255,255,255,0.06)", overflow: "hidden" }}>
-            <div style={{ width: `${(it.value / max) * 100}%`, height: "100%", background: it.color, borderRadius: 3, transition: "width 0.4s ease" }} />
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function ChartTrendArea({ points, color, format, theme }: {
-  points: { label: string; value: number }[]; color: string;
-  format: (n: number) => string; theme: any;
-}) {
-  if (points.length < 2 || points.every(p => p.value === 0)) {
-    return <div style={{ textAlign: "center", padding: "28px 0", color: theme.text.muted, fontFamily: theme.font.mono, fontSize: 11 }}>Not enough data — add more records to see a trend</div>;
-  }
-  const max = Math.max(...points.map(p => p.value), 1);
-  const W = 300, H = 100, padX = 2, padY = 8;
-  const innerW = W - padX * 2, innerH = H - padY * 2;
-  const stepX = innerW / (points.length - 1);
-  const xy = (i: number, v: number) => [padX + i * stepX, padY + innerH - (v / max) * innerH] as const;
-  const line = points.map((p, i) => { const [x, y] = xy(i, p.value); return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`; }).join(" ");
-  const area = `${line} L${(padX + innerW).toFixed(1)},${(padY + innerH).toFixed(1)} L${padX},${(padY + innerH).toFixed(1)} Z`;
-  const gradId = `trend-${color.replace(/[^a-z0-9]/gi, "")}`;
-  return (
-    <div>
-      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" style={{ display: "block", width: "100%", height: 110 }}>
-        <defs>
-          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={color} stopOpacity="0.35" />
-            <stop offset="100%" stopColor={color} stopOpacity="0" />
-          </linearGradient>
-        </defs>
-        <line x1={padX} y1={padY + innerH} x2={padX + innerW} y2={padY + innerH} stroke={theme.border.default} strokeWidth="1" />
-        <path d={area} fill={`url(#${gradId})`} />
-        <path d={line} fill="none" stroke={color} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-      </svg>
-      <div style={{ display: "flex", justifyContent: "space-between", marginTop: 6, fontSize: 9, fontFamily: theme.font.mono, color: theme.text.muted }}>
-        <span>{points[0].label}</span>
-        <span>peak {format(max)}</span>
-        <span>{points[points.length - 1].label}</span>
-      </div>
-    </div>
-  );
-}
-
-function ChartStackedBars({ buckets, format, theme }: {
-  buckets: { label: string; cash: number; mpesa: number }[];
-  format: (n: number) => string; theme: any;
-}) {
-  const max = Math.max(...buckets.map(b => b.cash + b.mpesa), 1);
-  if (buckets.length === 0 || buckets.every(b => b.cash + b.mpesa === 0)) {
-    return <div style={{ textAlign: "center", padding: "28px 0", color: theme.text.muted, fontFamily: theme.font.mono, fontSize: 11 }}>No payments in this period</div>;
-  }
-  return (
-    <div>
-      <div style={{ display: "flex", alignItems: "flex-end", gap: 2, height: 110, padding: "0 2px" }}>
-        {buckets.map((b, i) => {
-          const total = b.cash + b.mpesa;
-          const hPct = total / max;
-          const cPct = total > 0 ? (b.cash / total) * 100 : 0;
-          const mPct = total > 0 ? (b.mpesa / total) * 100 : 0;
-          return (
-            <div key={i} title={`${b.label}: ${format(total)}`}
-              style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", height: "100%", justifyContent: "flex-end", minWidth: 0 }}>
-              <div style={{ width: "100%", height: `${hPct * 100}%`, display: "flex", flexDirection: "column", borderRadius: 3, overflow: "hidden" }}>
-                {cPct > 0 && <div style={{ height: `${cPct}%`, background: "#34d399" }} />}
-                {mPct > 0 && <div style={{ height: `${mPct}%`, background: "#06b6d4" }} />}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      <div style={{ display: "flex", justifyContent: "space-between", marginTop: 6, fontSize: 9, fontFamily: theme.font.mono, color: theme.text.muted }}>
-        <span>{buckets[0].label}</span>
-        <span>{buckets[buckets.length - 1].label}</span>
-      </div>
-      <div style={{ display: "flex", gap: 14, marginTop: 10, justifyContent: "center", fontSize: 10, fontFamily: theme.font.mono }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-          <div style={{ width: 8, height: 8, borderRadius: 2, background: "#34d399" }} />
-          <span style={{ color: theme.text.muted }}>Cash</span>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-          <div style={{ width: 8, height: 8, borderRadius: 2, background: "#06b6d4" }} />
-          <span style={{ color: theme.text.muted }}>M-Pesa</span>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function useWindowWidth() {
-  const [w, setW] = useState(window.innerWidth);
-  useEffect(() => {
-    const h = () => setW(window.innerWidth);
-    window.addEventListener("resize", h);
-    return () => window.removeEventListener("resize", h);
-  }, []);
-  return w;
-}
+import { fmt } from "../features/activity/shared/format";
+import { useWindowWidth } from "../features/activity/shared/useWindowWidth";
+import { getChartRangeBounds, inRange } from "../features/activity/shared/chartRange";
+import type { ChartRange } from "../features/activity/shared/chartRange";
+import { ChartCard, ChartDonut, ChartLegend, ChartBarsH, ChartStackedBars } from "../features/activity/shared/ChartPrimitives";
+import type { ChartSlice } from "../features/activity/shared/ChartPrimitives";
+import RangeChips from "../features/activity/shared/RangeChips";
+import type { CreditSale, CreditPayment, TransactionReturn, CustomerCreditGroup, ProductAttrsMap } from "../features/activity/credit/types";
+import { owedByCustomer, owedByShop, buildBalanceTimeline, groupByCustomer, getGroupShopOwes, getOutstandingItems, displayItemName, creditPaymentBuckets } from "../features/activity/credit/CreditMath";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
-
-type RequestType = "stock_request" | "damage_report" | "demand_report" | "message";
-type RequestStatus = "pending" | "approved" | "rejected";
 type ActiveTab = "requests" | "expenses" | "credit" | "outsourced";
-type ExpenseSource = "shop" | "owner" | "loan" | "other";
 
-interface ShopRequest {
-  id: string;
-  type: RequestType;
-  product_id: string | null;
-  product_name: string | null;
-  quantity: number | null;
-  message: string;
-  status: RequestStatus;
-  owner_reply: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-interface StockProduct {
-  id: string;
-  name: string;
-  sku: string;
-}
-
-interface ShopAgent {
-  id: string;
-  pin: string;
-  active: boolean;
-  agent: { id: string; name: string; agent_id: string; avatar: string };
-}
-
-interface Expense {
-  id: string;
-  amount: number;
-  description: string;
-  payment_method: string;
-  cash_amount: number;
-  mpesa_amount: number;
-  logged_by: string;
-  logged_by_name: string;
-  created_at: string;
-  updated_at: string;
-  expense_date?: string;
-  source: ExpenseSource;
-  source_label: string | null;
-}
-
-interface CreditSaleItem {
-  allocation_id: string;
-  product_id: string;
-  product_name: string;
-  quantity: number;
-  unit_price: number;
-  subtotal: number;
-}
-
-interface CreditPayment {
-  id: string;
-  amount: number;
-  payment_method: "cash" | "mpesa";
-  mpesa_ref: string | null;
-  collected_by_agent_id: string | null;
-  collected_by_name: string | null;
-  created_at: string;
-}
-
-interface CreditSale {
-  id: string;
-  amount: number;
-  amount_paid: number;
-  customer_name: string;
-  customer_phone: string;
-  seller_name: string;
-  seller_agent_id: string;
-  status: "pending" | "partial" | "paid" | "returned";
-  items: CreditSaleItem[];
-  created_at: string;
-}
-
-interface CustomerCreditGroup {
-  key: string;
-  customer_name: string;
-  customer_phone: string;
-  sales: CreditSale[];
-  totalOutstanding: number;
-  totalPaid: number;
-  totalAmount: number;
-  hasOpen: boolean;
-  latestSaleAt: number;
-}
-
-interface TransactionReturn {
-  id: string;
-  original_transaction_id: string;
-  product_id: string | null;
-  product_name: string;
-  quantity_returned: number;
-  unit_price: number;
-  amount_refunded: number;
-  refund_cash_amount: number;       // ← actual cash handed back
-  refund_mpesa_amount: number;      // ← actual M-Pesa handed back
-  refund_method: string | null;     // 'cash' | 'mpesa' | 'split' | null
-  reason: string;
-  created_at: string;
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-const REQUEST_TYPES: { value: RequestType; label: string; icon: string; desc: string; color: string }[] = [
-  { value: "stock_request", label: "Stock Request",   icon: "📦", desc: "Request more stock of a product",         color: "#06b6d4" },
-  { value: "damage_report", label: "Damage / Loss",   icon: "⚠️", desc: "Report damaged or lost product",          color: "#f87171" },
-  { value: "demand_report", label: "Customer Demand", icon: "📣", desc: "Customers asking for a product you lack", color: "#a78bfa" },
-  { value: "message",       label: "General Message", icon: "💬", desc: "Send a message or note to your owner",    color: "#34d399" },
-];
-
-function timeAgo(iso: string): string {
-  const diff = Date.now() - new Date(iso).getTime();
-  if (diff < 60_000) return "Just now";
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
-  return new Date(iso).toLocaleDateString("en-KE", { day: "numeric", month: "short" });
-}
-
-function statusBadge(status: RequestStatus) {
-  const map = {
-    pending:  { label: "Pending",  bg: "rgba(234,179,8,0.12)",   border: "rgba(234,179,8,0.3)",   color: "#fbbf24" },
-    approved: { label: "Approved", bg: "rgba(52,211,153,0.12)",  border: "rgba(52,211,153,0.3)",  color: "#34d399" },
-    rejected: { label: "Rejected", bg: "rgba(248,113,113,0.12)", border: "rgba(248,113,113,0.3)", color: "#f87171" },
-  };
-  const s = map[status];
-  return (
-    <span style={{ background: s.bg, border: `1px solid ${s.border}`, color: s.color, borderRadius: 6, padding: "2px 8px", fontSize: 10, fontFamily: "DM Mono, monospace", fontWeight: 500 }}>
-      {s.label}
-    </span>
-  );
-}
-
-const EXPENSE_SOURCES: { value: ExpenseSource; label: string; icon: string }[] = [
-  { value: "shop",  label: "Shop",           icon: "🏪" },
-  { value: "owner", label: "Owner's pocket", icon: "👤" },
-  { value: "loan",  label: "Loan / credit",  icon: "🏦" },
-  { value: "other", label: "Other…",         icon: "✏️" },
-];
-
-// ─── Expense charts view ──────────────────────────────────────────────
-function ExpensesCharts({ expenses, range, setRange, theme, isMobile, fmt }: {
-  expenses: Expense[];
-  range: ChartRange;
-  setRange: (r: ChartRange) => void;
-  theme: any;
-  isMobile: boolean;
-  fmt: (n: number) => string;
-}) {
-  const { start, end } = getChartRangeBounds(range);
-  const rows = expenses.filter(e => inRange(new Date((e as any).expense_date || e.created_at), start, end));
-
-  const trend = expenseBucketize(expenses, range);
-  const total = rows.reduce((s, e) => s + e.amount, 0);
-  const cash  = rows.reduce((s, e) => s + Number(e.cash_amount  || 0), 0);
-  const mpesa = rows.reduce((s, e) => s + Number(e.mpesa_amount || 0), 0);
-
-  const bySource: ChartSlice[] = (["shop","owner","loan","other"] as const).map(src => ({
-    label: src === "shop" ? "🏪 Shop" : src === "owner" ? "👤 Owner" : src === "loan" ? "🏦 Loan" : "✏️ Other",
-    value: rows.filter(e => e.source === src).reduce((s, e) => s + e.amount, 0),
-    color: src === "shop" ? "#f87171" : src === "owner" ? "#c084fc" : src === "loan" ? "#fbbf24" : "#6b7280",
-  }));
-
-  const byAgentMap = new Map<string, number>();
-  for (const e of rows) byAgentMap.set(e.logged_by_name, (byAgentMap.get(e.logged_by_name) || 0) + e.amount);
-  const byAgent = [...byAgentMap.entries()]
-    .map(([label, value]) => ({ label, value, color: "#06b6d4" }))
-    .sort((a, b) => b.value - a.value)
-    .slice(0, 8);
-
-  const cashSlices: ChartSlice[] = [
-    { label: "💵 Cash",   value: cash,  color: "#34d399" },
-    { label: "📱 M-Pesa", value: mpesa, color: "#06b6d4" },
-  ];
-
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <RangeChips range={range} setRange={setRange} theme={theme} />
-
-      <ChartCard title="Spending trend" sub={`${fmt(total)} · ${rows.length} record${rows.length !== 1 ? "s" : ""}`} theme={theme}>
-        <ChartTrendArea points={trend} color="#f87171" format={fmt} theme={theme} />
-      </ChartCard>
-
-      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 12 }}>
-        <ChartCard title="Cash vs M-Pesa" sub="how expenses were paid" theme={theme}>
-          <ChartDonut slices={cashSlices} centerLabel={fmt(total)} centerSub="total" theme={theme} />
-          <ChartLegend slices={cashSlices} format={fmt} theme={theme} />
-        </ChartCard>
-        <ChartCard title="By source" sub="whose money paid" theme={theme}>
-          <ChartDonut slices={bySource} centerLabel={fmt(total)} centerSub="total" theme={theme} />
-          <ChartLegend slices={bySource} format={fmt} theme={theme} />
-        </ChartCard>
-      </div>
-
-      <ChartCard title="By agent" sub="who spent the most" theme={theme}>
-        <ChartBarsH items={byAgent} format={fmt} theme={theme} />
-      </ChartCard>
-    </div>
-  );
-}
 
 // ─── Credit charts view ───────────────────────────────────────────────
 function CreditCharts({ creditSales, creditReturns, creditPayments, range, setRange, groupByCustomer, theme, fmt }: {
@@ -705,92 +97,30 @@ function CreditCharts({ creditSales, creditReturns, creditPayments, range, setRa
   );
 }
 
-// ─── Shared small chip row ────────────────────────────────────────────
-function RangeChips({ range, setRange, theme }: {
-  range: ChartRange; setRange: (r: ChartRange) => void; theme: any;
-}) {
-  const opts: { key: ChartRange; label: string }[] = [
-    { key: "today", label: "Today"      },
-    { key: "week",  label: "This week"  },
-    { key: "month", label: "This month" },
-    { key: "year",  label: "This year"  },
-    { key: "all",   label: "All time"   },
-  ];
-  return (
-    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-      {opts.map(o => {
-        const active = range === o.key;
-        return (
-          <button key={o.key} onClick={() => setRange(o.key)}
-            style={{
-              padding: "5px 11px", borderRadius: 20,
-              border: `1px solid ${active ? theme.accent.cyan : theme.border.default}`,
-              background: active ? "rgba(6,182,212,0.12)" : "transparent",
-              color: active ? theme.accent.cyan : theme.text.muted,
-              fontFamily: theme.font.mono, fontSize: 11,
-              fontWeight: active ? 700 : 500, cursor: "pointer",
-            }}>
-            {o.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
  // ── Component ─────────────────────────────────────────────────────────────────
 
  export default function PosRequests() {
    const { theme } = useTheme();
-  const { shop, logout } = useShopAuth();
-   const { isOnline, pendingCount: offlineQueueCount, refreshPendingCount } = useNetwork();
-   const width = useWindowWidth();
-   const isMobile = width < 640;
-  const isTablet = width < 1024;
-
+  const { shop } = useShopAuth();
+  const { isOnline } = useNetwork();
+  const width = useWindowWidth();
+  const isMobile = width < 640;
+  
+ 
+   const lockout = usePinLockout()
   
 
     const [activeTab, setActiveTab] = useState<ActiveTab>("credit");
 
         // ── Sub-tabs + chart ranges ──
-    const [expSubTab,          setExpSubTab]          = useState<"list" | "charts">("list");
+
     const [creditSubTab,       setCreditSubTab]       = useState<"list" | "charts">("list");
-    const [expChartsRange,     setExpChartsRange]     = useState<ChartRange>("today");
     const [creditChartsRange,  setCreditChartsRange]  = useState<ChartRange>("today");
 
    // Offline queued misc items (requests + expenses)
-  const [queuedItems, setQueuedItems] = useState<(QueuedRequest | QueuedExpense)[]>([]);
-   useEffect(() => {
-    const all = getMiscQueue();
-    setQueuedItems(all.map(i => {
-      const { kind: _k, ...rest } = i as any;
-      return rest as QueuedRequest | QueuedExpense;
-    }));
-    }, [offlineQueueCount]);
+  const queuedItems = useMiscQueue();
+         
 
-    // ── Requests state ────────────────────────────────────────────────────
-    const [requests, setRequests]     = useState<ShopRequest[]>([]);
-    const [products, setProducts]     = useState<StockProduct[]>([]);
-    const [loading, setLoading]       = useState(true);
-    const [showForm, setShowForm]     = useState(false);
-    const [submitting, setSubmitting] = useState(false);
-    const [expandedId, setExpandedId] = useState<string | null>(null);
-
-    // Form state
-    const [type, setType]             = useState<RequestType>("stock_request");
-    const [productId, setProductId]   = useState("");
-    const [quantity, setQuantity]     = useState("");
-    const [message, setMessage]       = useState("");
-    const [formError, setFormError]   = useState("");
-    const [successMsg, setSuccessMsg] = useState("");
-
-    const needsProduct = type === "stock_request" || type === "damage_report" || type === "demand_report";
-    const needsQty     = type === "stock_request" || type === "damage_report";
-     
-    
-    //Expenses
-    const [expenseDate, setExpenseDate] = useState<string>(todayLocal());
-    const [expenseEndDate, setExpenseEndDate] = useState<string>(todayLocal());
 
     // ── Replace (exchange) for credit sales ───────────────────
     const [replaceTarget,   setReplaceTarget]   = useState<CreditSale | null>(null);
@@ -847,43 +177,6 @@ function RangeChips({ range, setRange, theme }: {
     // ── Agents state ──────────────────────────────────────────────────────
     const [agents, setAgents] = useState<ShopAgent[]>([]);
 
-    // ── Expenses state ────────────────────────────────────────────────────
-    const [expenses,      setExpenses]      = useState<Expense[]>([]);
-    const [expLoading,    setExpLoading]    = useState(false);
-
-    const [expSearch,       setExpSearch]       = useState("");
-    const [expSourceFilter, setExpSourceFilter] = useState<"all" | ExpenseSource>("all");
-    const [expDateFilter,   setExpDateFilter]   = useState<"all" | "today" | "week" | "month" | "year" | "specific">("all");
-    const [expMonthFilter,  setExpMonthFilter]  = useState("");
-    const [expPage,         setExpPage]         = useState(1);
-    const EXP_PAGE_SIZE = 15;
-
-
-    const [logOpen,        setLogOpen]        = useState(false);
-    const [expDesc,        setExpDesc]        = useState("");
-    const [expCashAmount,  setExpCashAmount]  = useState("");
-    const [expMpesaAmount, setExpMpesaAmount] = useState("");
-    const [expSource,      setExpSource]      = useState<ExpenseSource>("shop");
-    const [expSourceLabel, setExpSourceLabel] = useState("");
-    const [expDatePreset, setExpDatePreset] = useState<"today" | "week" | "month" | "year" | "custom">("today"); 
-    const [expAgent,       setExpAgent]       = useState<ShopAgent | null>(null);
-    const [expPin,         setExpPin]         = useState("");
-    const [expPinError,    setExpPinError]    = useState("");
-    const [expPinShake,    setExpPinShake]    = useState(false);
-    const [expProcessing,  setExpProcessing]  = useState(false);
-    const [expError,       setExpError]       = useState("");
-    const [shopCashTotal,   setShopCashTotal]   = useState<number | null>(null);
-    const [shopMpesaTotal,  setShopMpesaTotal]  = useState<number | null>(null);
-
-    const [editTarget,    setEditTarget]    = useState<Expense | null>(null);
-    const [editAmount,    setEditAmount]    = useState("");
-    const [editDesc,      setEditDesc]      = useState("");
-    const [editAgent,     setEditAgent]     = useState<ShopAgent | null>(null);
-    const [editPin,       setEditPin]       = useState("");
-    const [editPinError,  setEditPinError]  = useState("");
-    const [editPinShake,  setEditPinShake]  = useState(false);
-    const [editProcessing,setEditProcessing]= useState(false);
-    const [editError,     setEditError]     = useState("");
 
     // ── Credit state ──────────────────────────────────────────────────────
     const [creditSales,    setCreditSales]    = useState<CreditSale[]>([]);
@@ -925,10 +218,7 @@ function RangeChips({ range, setRange, theme }: {
     const [creditPage,   setCreditPage]   = useState(1);
     const CREDIT_PAGE_SIZE = 15;
 
-    const [productAttrs, setProductAttrs] = useState<Record<string, {
-      base_name: string;
-      attributes: { Size?: string; Color?: string; [k: string]: string | undefined } | null;
-    }>>({});
+    const [productAttrs, setProductAttrs] = useState<ProductAttrsMap>({});
     
 
     const [businessName,    setBusinessName]    = useState("");
@@ -940,12 +230,6 @@ function RangeChips({ range, setRange, theme }: {
 
 
 
-    // ── Shared PIN lockout ────────────────────────────────────────────────
-    const PIN_MAX_FAILS   = 5;
-    const PIN_LOCKOUT_MS  = 30_000;
-    const [pinModalFails,       setPinModalFails]       = useState(0);
-    const [pinModalCountdown,   setPinModalCountdown]   = useState(0);
-    const pinLockTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
     const [returnItems, setReturnItems] = useState<{ product_id: string; product_name: string; original_qty: number; remaining_qty: number; unit_price: number; return_qty: number }[]>([]);
     const openReturnModal = async (cs: CreditSale) => {
@@ -999,102 +283,24 @@ function RangeChips({ range, setRange, theme }: {
     setReturnError("");
   };
 
-  const startPinCountdown = useCallback((until: number) => {
-    if (pinLockTimerRef.current) clearInterval(pinLockTimerRef.current);
-    const tick = () => {
-      const rem = Math.ceil((until - Date.now()) / 1000);
-      if (rem <= 0) { setPinModalCountdown(0); if (pinLockTimerRef.current) clearInterval(pinLockTimerRef.current); }
-      else setPinModalCountdown(rem);
-    };
-    tick();
-    pinLockTimerRef.current = setInterval(tick, 500);
-  }, []);
-
-  useEffect(() => () => { if (pinLockTimerRef.current) clearInterval(pinLockTimerRef.current); }, []);
-
-  const resetPinLockout = useCallback(() => {
-    setPinModalFails(0); setPinModalCountdown(0);
-    if (pinLockTimerRef.current) { clearInterval(pinLockTimerRef.current); pinLockTimerRef.current = null; }
-  }, []);
-
-  const recordPinFail = useCallback(() => {
-    const next = pinModalFails + 1;
-    setPinModalFails(next);
-    if (next >= PIN_MAX_FAILS) {
-      const until = Date.now() + PIN_LOCKOUT_MS;
-      startPinCountdown(until);
-    }
-  }, [pinModalFails, startPinCountdown]);
-
-  const pinIsLocked = pinModalCountdown > 0;
-
-  // ── Fetch requests + products ─────────────────────────────────────────
-  const fetchData = useCallback(async () => {
-    if (!shop) return;
-    // Use SECURITY DEFINER RPC for shop_requests so reads work without an auth session
-    const [reqRes, allocRes] = await Promise.all([
-      supabase.rpc("get_shop_requests", { p_shop_id: shop.id }),
-      supabase.from("shop_allocations").select("product_id").eq("shop_id", shop.id),
-    ]);
-
-    setRequests((reqRes.data || []) as ShopRequest[]);
-
-    const productIds = [...new Set((allocRes.data || []).map((a: any) => a.product_id).filter(Boolean))];
-    const prods: StockProduct[] = [];
-    if (productIds.length > 0) {
-      const { data: prodsData } = await supabase.from("products").select("id, name, sku").in("id", productIds);
-      for (const p of prodsData ?? []) prods.push({ id: p.id, name: p.name, sku: p.sku ?? "" });
-    }
-    setProducts(prods);
-    setLoading(false);
-  }, [shop]);
-
-  useEffect(() => { fetchData(); }, [fetchData]);
-
   // ── Fetch agents (SECURITY DEFINER — works without auth session) ─────
   const fetchAgents = useCallback(async () => {
     if (!shop) return;
-    const { data: shopAgentsRaw } = await supabase.rpc("get_shop_agents", { p_shop_id: shop.id });
-
-    setAgents((shopAgentsRaw || []).map((r: any) => ({
-      id: r.id, pin: r.pin, active: r.active,
-      agent: {
-        id:       r.agent_id,
-        name:     r.agent_name ?? "Agent",
-        agent_id: r.agent_code ?? "",
-        avatar:   r.agent_avatar ?? "",
-      },
-    })));
+    const { data: shopAgentsRaw } = await supabase.rpc("get_shop_agents_v2", { p_shop_id: shop.id });
+      setAgents((shopAgentsRaw || []).map((r: any) => ({
+        id: r.id, active: r.active,
+        agent: { id: r.agent_id, name: r.agent_name ?? "Agent", agent_id: r.agent_code ?? "", avatar: r.agent_avatar ?? "" },
+      })));
   }, [shop]);
 
   useEffect(() => { fetchAgents(); }, [fetchAgents]);
 
-  // ── Fetch expenses (SECURITY DEFINER — works without auth session) ────
-  const fetchExpenses = useCallback(async () => {
-    if (!shop) return;
-    setExpLoading(true);
-    const { data } = await supabase.rpc("get_shop_expenses", { p_shop_id: shop.id });
-    setExpenses((data || []) as Expense[]);
-    setExpLoading(false);
-  }, [shop]);
-
-  useEffect(() => { fetchExpenses(); }, [fetchExpenses]);
-
-  useEffect(() => {
-  setExpPage(1);
-}, [expSearch, expSourceFilter, expDateFilter, expMonthFilter]);
 
 useEffect(() => {
   setCreditPage(1);
 }, [creditSearch, creditFilter, creditDateFilter, creditMonthFilter]);
 
-  useEffect(() => {
-    if (!shop) return;
-    const ch = supabase.channel("shop-expenses-live-req")
-      .on("postgres_changes", { event: "*", schema: "public", table: "shop_expenses", filter: `shop_id=eq.${shop.id}` }, fetchExpenses)
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [shop, fetchExpenses]);
+ 
 
   // ── Fetch credit sales (SECURITY DEFINER — works without auth session) ─
   const fetchCreditSales = useCallback(async () => {
@@ -1198,258 +404,7 @@ useEffect(() => {
   });
 }, [creditSubTab, creditSales, creditPayments, fetchPaymentsFor]);
 
-  // ── Realtime for requests ─────────────────────────────────────────────
-  useEffect(() => {
-    if (!shop) return;
-    const ch = supabase.channel("shop-requests-live")
-      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "shop_requests", filter: `shop_id=eq.${shop.id}` }, () => fetchData())
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "shop_requests", filter: `shop_id=eq.${shop.id}` }, () => fetchData())
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [shop, fetchData]);
 
-  // ── Requests form ─────────────────────────────────────────────────────
-  const resetForm = () => {
-    setType("stock_request"); setProductId(""); setQuantity("");
-    setMessage(""); setFormError(""); setSuccessMsg("");
-  };
-
-  const handleSubmit = async () => {
-    setFormError("");
-    if (needsProduct && !productId) { setFormError("Please select a product."); return; }
-    if (needsQty && (!quantity || parseInt(quantity) < 1)) { setFormError("Please enter a valid quantity."); return; }
-    if (!message.trim()) { setFormError("Please add a message."); return; }
-    if (!shop?.owner_id) { setFormError("Owner not found. Contact support."); return; }
-
-    setSubmitting(true);
-    const selectedProduct = products.find(p => p.id === productId);
-    const payload = {
-      owner_id:     shop.owner_id,
-      shop_id:      shop.id,
-      type,
-      product_id:   needsProduct && productId && productId !== "__other__" ? productId : null,
-      product_name: needsProduct && selectedProduct ? selectedProduct.name : needsProduct && productId === "__other__" ? "Other" : null,
-      quantity:     needsQty && quantity ? parseInt(quantity) : null,
-      message:      message.trim(),
-      // Note: status is intentionally omitted — the table default sets it to "pending"
-    };
-
-    if (!isOnline) {
-      enqueueRequest({
-        shopId: shop.id, ownerId: shop.owner_id,
-        requestType: type,
-        productId:   payload.product_id,
-        productName: payload.product_name,
-        quantity:    payload.quantity,
-        message:     payload.message,
-      });
-      refreshPendingCount();
-      setSuccessMsg("Request queued — will send when connection returns ✓");
-      setSubmitting(false);
-      resetForm();
-      setTimeout(() => { setShowForm(false); setSuccessMsg(""); }, 2000);
-      return;
-    }
-
-    try {
-      // Use a SECURITY DEFINER RPC so the insert always succeeds regardless of
-      // the shop's JWT state — same pattern as insert_shop_transaction.
-      const { error } = await supabase.rpc("insert_shop_request", {
-        p_owner_id:     payload.owner_id,
-        p_shop_id:      payload.shop_id,
-        p_type:         payload.type,
-        p_product_id:   payload.product_id ?? null,
-        p_product_name: payload.product_name ?? null,
-        p_quantity:     payload.quantity ?? null,
-        p_message:      payload.message,
-      });
-
-      if (error) {
-        console.error("Request insert error:", JSON.stringify(error));
-        setFormError(`Failed to send: ${error.message || "Unknown error"}`);
-        setSubmitting(false);
-        return;
-      }
-    } catch (err) {
-      console.error("Unexpected error submitting request:", err);
-      setFormError(`Failed to send: ${err instanceof Error ? err.message : String(err)}`);
-      setSubmitting(false);
-      return;
-    }
-    setSuccessMsg("Request sent to your owner ✓");
-    setSubmitting(false);
-    resetForm();
-    setTimeout(() => { setShowForm(false); setSuccessMsg(""); fetchData(); }, 1500);
-  };
-
-
- // ── Fetch shop sales totals (overall + per payment method) when expense modal opens ──
-useEffect(() => {
-  if (!logOpen || !shop) return;
-  setShopCashTotal(null); setShopMpesaTotal(null);
-
-  supabase
-    .rpc("get_shop_balance_as_of", {
-      p_shop_id: shop.id,
-      p_start_date: expenseDate,
-      p_end_date: expenseEndDate,
-    })
-    .then(({ data, error }) => {
-      if (error) {
-        console.error("get_shop_balance_as_of error:", error);
-        return;
-      }
-      const row = Array.isArray(data) ? data[0] : data;
-      setShopCashTotal(Number(row?.cash_available ?? 0));
-      setShopMpesaTotal(Number(row?.mpesa_available ?? 0));
-    });
-}, [logOpen, shop, expenseDate, expenseEndDate]);
-
-const handleLogExpense = async (agent: ShopAgent) => {
-  const expCash  = Math.round(Number(expCashAmount)  || 0);
-  const expMpesa = Math.round(Number(expMpesaAmount) || 0);
-  const amount   = expCash + expMpesa;
-  if (!amount || amount <= 0) { setExpError("Enter a Cash or M-Pesa amount."); return; }
-  if (!expDesc.trim()) { setExpError("Describe the expense."); return; }
-
-  // Validate custom label
-  if (expSource === "other" && !expSourceLabel.trim()) {
-    setExpError("Please name the source."); return;
-  }
-
-  const autoMethod = expCash > 0 && expMpesa > 0 ? "split" : expMpesa > 0 ? "mpesa" : "cash";
-
-  // Balance check — ONLY shop-funded expenses deduct from shop cash
-  if (expSource === "shop") {
-    const cashAvail  = shopCashTotal  !== null ? Math.max(0, shopCashTotal)  : null;
-    const mpesaAvail = shopMpesaTotal !== null ? Math.max(0, shopMpesaTotal) : null;
-    if (cashAvail  !== null && expCash  > cashAvail)  { setExpError(`Cash exceeds available (${fmt(cashAvail)}).`);  return; }
-    if (mpesaAvail !== null && expMpesa > mpesaAvail) { setExpError(`M-Pesa exceeds available (${fmt(mpesaAvail)}).`); return; }
-  }
-  // external sources: no check — the money came from outside the till
-
-  setExpProcessing(true);
-
-  if (!isOnline) {
-    enqueueExpense({
-      shopId: shop!.id, ownerId: shop!.owner_id, amount,
-      description: expDesc.trim(),
-      loggedBy: agent.agent.id, loggedByName: agent.agent.name,
-      paymentMethod: autoMethod, cashAmount: expCash, mpesaAmount: expMpesa,
-      expenseDate, source: expSource,
-      sourceLabel: expSource === "other" ? expSourceLabel.trim() : null,
-    });
-    refreshPendingCount();
-    setLogOpen(false);
-    setExpDesc(""); setExpCashAmount(""); setExpMpesaAmount(""); setExpAgent(null);
-    setExpPin(""); setExpError(""); setExpProcessing(false);
-    setExpSource("shop"); setExpSourceLabel("");   // ← reset source too
-    setExpenseDate(todayLocal());
-    setExpenseEndDate(todayLocal());
-    setExpDatePreset("today");
-    return;
-  }
-
-  const { error } = await supabase.rpc("insert_shop_expense", {
-    p_shop_id:        shop?.id,
-    p_owner_id:       shop?.owner_id,
-    p_amount:         amount,
-    p_description:    expDesc.trim(),
-    p_logged_by:      agent.agent.id,
-    p_logged_by_name: agent.agent.name,
-    p_payment_method: autoMethod,
-    p_cash_amount:    expCash,
-    p_mpesa_amount:   expMpesa,
-    p_expense_date:   expenseDate,
-    p_source:         expSource,
-    p_source_label:   expSource === "other" ? expSourceLabel.trim() : null,
-  });
-  if (error) {
-    console.error("insert_shop_expense error:", error.message, error.code, error.details);
-    setExpProcessing(false); setExpError("Failed to save expense. Try again."); return;
-  }
-  setLogOpen(false);
-  setExpDesc(""); setExpCashAmount(""); setExpMpesaAmount(""); setExpAgent(null);
-  setExpPin(""); setExpError(""); setExpProcessing(false);
-  setExpSource("shop"); setExpSourceLabel("");   // ← reset source too
-  setExpenseDate(todayLocal());
-  setExpenseEndDate(todayLocal());
-  setExpDatePreset("today");
-  fetchExpenses();
-};
-
-  const openEdit = (exp: Expense) => {
-    setEditTarget(exp);
-    setEditAmount(String(exp.amount));
-    setEditDesc(exp.description);
-    setEditAgent(null); setEditPin(""); setEditPinError(""); setEditError("");
-  };
-
-  const handleEditExpense = async (agent: ShopAgent) => {
-    if (!editTarget) return;
-    if (agent.agent.id !== editTarget.logged_by) {
-      setEditPinError(`Only ${editTarget.logged_by_name} can edit this expense.`);
-      setEditPinShake(true); setEditPin("");
-      setTimeout(() => setEditPinShake(false), 400);
-      return;
-    }
-    const amount = parseFloat(editAmount);
-    if (!amount || amount <= 0) { setEditError("Enter a valid amount."); return; }
-    if (!editDesc.trim()) { setEditError("Describe the expense."); return; }
-    setEditProcessing(true);
-    const { error } = await supabase.rpc("update_shop_expense", {
-      p_expense_id:  editTarget.id,
-      p_amount:      amount,
-      p_description: editDesc.trim(),
-    });
-    if (error) { setEditProcessing(false); setEditError("Failed to update expense."); return; }
-    setEditTarget(null);
-    setEditAmount(""); setEditDesc(""); setEditAgent(null); setEditPin(""); setEditError(""); setEditProcessing(false);
-    fetchExpenses();
-  };
-
-  const resetLogModal = () => {
-  setLogOpen(false);
-  setExpDesc(""); setExpCashAmount(""); setExpMpesaAmount(""); setExpAgent(null);
-  setExpPin(""); setExpPinError(""); setExpError(""); setExpProcessing(false);
-  setExpenseDate(todayLocal());  
-  setExpenseEndDate(todayLocal());
-  setExpDatePreset("today");
-  resetPinLockout();
-  setExpSource("shop");
-  setExpSourceLabel("");
-};
-
-const applyExpDatePreset = (preset: "today" | "week" | "month" | "year" | "custom") => {
-  setExpDatePreset(preset);
-  if (preset === "custom") return;         // don't touch dates; user will edit manually
-
-  const today = new Date();
-  let start   = new Date(today);
-
-  if (preset === "week") {
-    start.setDate(today.getDate() - today.getDay());   // Sunday → today
-  } else if (preset === "month") {
-    start = new Date(today.getFullYear(), today.getMonth(), 1);
-  } else if (preset === "year") {
-    start = new Date(today.getFullYear(), 0, 1);
-  }
-  // preset === "today" → start = today (as initialized)
-
-  const toIso = (d: Date) =>
-    `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
-
-  setExpenseDate(toIso(start));
-  setExpenseEndDate(toIso(today));
-  setExpError("");
-};
-
-  const resetEditModal = () => {
-    setEditTarget(null);
-    setEditAmount(""); setEditDesc(""); setEditAgent(null);
-    setEditPin(""); setEditPinError(""); setEditError(""); setEditProcessing(false);
-    resetPinLockout();
-  };
 
   // ── Credit handlers ───────────────────────────────────────────────────
   const handleRecordPayment = async (agent: ShopAgent) => {
@@ -1575,7 +530,7 @@ const applyExpDatePreset = (preset: "today" | "week" | "month" | "year" | "custo
     setPayGroupSales(null);
     setPayMpesaRef(""); setPayCashAmount(""); setPayMpesaAmount("");
     setPayAgent(null); setPayPin(""); setPayPinError(""); setPayError(""); setPayProcessing(false);
-    resetPinLockout();
+    lockout.reset();
   };
 
  
@@ -1818,7 +773,7 @@ const resetReplaceModal = () => {
   setReplaceError("");
   setReplaceSuccess(false);
   setReplaceProcessing(false);
-  resetPinLockout();
+  lockout.reset();
   setReplaceCustomOpen(false);
   setReplaceCustomName("");
   setReplaceCustomPrice("");
@@ -1938,16 +893,15 @@ if (tot > refundable + 0.5) {
      setReturnPinError(""); 
      setReturnError(""); 
      setReturnProcessing(false);
-    resetPinLockout();
+    lockout.reset();
   };
 
   // ── Computed ──────────────────────────────────────────────────────────
-  const pendingCount   = requests.filter(r => r.status === "pending").length;
-  const totalExpenses  = expenses.reduce((s, e) => s + e.amount, 0);
+
   const openCredit     = creditSales.filter(c => c.status === "pending" || c.status === "partial");
 
   // ── Credit tab search / filter / pagination ─────────────────
-const allCreditGroups = groupByCustomer(creditSales);
+const allCreditGroups = groupByCustomer(creditSales, creditReturns);
 
 const filteredCreditGroups = allCreditGroups.filter(g => {
   // ── Date filter — group passes if at least one sale is in range ──
@@ -2000,163 +954,16 @@ const filteredCreditGroups = allCreditGroups.filter(g => {
 const creditTotalExtended    = creditSales.reduce((s, cs) => s + cs.amount, 0);
 const creditTotalPaid        = creditSales.reduce((s, cs) => s + cs.amount_paid, 0);
 const creditTotalOutstanding = allCreditGroups.reduce((s, g) => s + g.totalOutstanding, 0);
-const creditTotalShopOwes    = allCreditGroups.reduce((s, g) => s + getGroupShopOwes(g), 0);
+const creditTotalShopOwes    = allCreditGroups.reduce((s, g) => s + getGroupShopOwes(g, creditReturns), 0);
 
 const totalCreditPages  = Math.max(1, Math.ceil(filteredCreditGroups.length / CREDIT_PAGE_SIZE));
 const safeCreditPage    = Math.min(creditPage, totalCreditPages);
 const pagedCreditGroups = filteredCreditGroups.slice((safeCreditPage - 1) * CREDIT_PAGE_SIZE, safeCreditPage * CREDIT_PAGE_SIZE);
 
-  const filteredExpenses = expenses.filter(e => {
-  // source
-  if (expSourceFilter !== "all" && e.source !== expSourceFilter) return false;
-
-  // search
-  if (expSearch.trim()) {
-    const q = expSearch.toLowerCase();
-    const hay = `${e.description} ${e.logged_by_name} ${e.source_label ?? ""} ${e.amount}`.toLowerCase();
-    if (!hay.includes(q)) return false;
-  }
-
-  // date
-  const d = new Date((e as any).expense_date || e.created_at);
-  const now = new Date();
-  if (expDateFilter === "today") {
-    if (d.toDateString() !== now.toDateString()) return false;
-  } else if (expDateFilter === "week") {
-    const start = new Date(now);
-    start.setDate(now.getDate() - now.getDay());
-    start.setHours(0, 0, 0, 0);
-    if (d < start) return false;
-  } else if (expDateFilter === "month") {
-    if (d.getMonth() !== now.getMonth() || d.getFullYear() !== now.getFullYear()) return false;
-  } else if (expDateFilter === "year") {
-    if (d.getFullYear() !== now.getFullYear()) return false;
-  } else if (expDateFilter === "specific" && expMonthFilter) {
-    const [y, m] = expMonthFilter.split("-").map(Number);
-    if (d.getFullYear() !== y || d.getMonth() !== m - 1) return false;
-  }
-  return true;
-});
-
-const filteredExpTotal    = filteredExpenses.reduce((s, e) => s + e.amount, 0);
-const filteredShopTotal   = filteredExpenses.filter(e => e.source === "shop").reduce((s, e) => s + e.amount, 0);
-const filteredExtTotal    = filteredExpTotal - filteredShopTotal;
-
-const totalExpPages = Math.max(1, Math.ceil(filteredExpenses.length / EXP_PAGE_SIZE));
-const safeExpPage   = Math.min(expPage, totalExpPages);
-const pagedExpenses = filteredExpenses.slice((safeExpPage - 1) * EXP_PAGE_SIZE, safeExpPage * EXP_PAGE_SIZE);
 
   const statusColor = (s: string) => s === "paid" ? "#34d399" : s === "returned" ? "#6b7280" : s === "partial" ? "#fbbf24" : "#f87171";
   const statusLabel = (s: string) => s === "paid" ? "Paid" : s === "returned" ? "Returned" : s === "partial" ? "Partial" : "Pending";
 
-  function groupByCustomer(sales: CreditSale[]): CustomerCreditGroup[] {
-    const map = new Map<string, CustomerCreditGroup>();
-    for (const cs of sales) {
-      const key = (cs.customer_phone || cs.customer_name).toLowerCase().trim();
-      if (!map.has(key)) {
-        map.set(key, {
-          key,
-          customer_name: cs.customer_name,
-          customer_phone: cs.customer_phone,
-          sales: [],
-          totalOutstanding: 0,
-          totalPaid: 0,
-          totalAmount: 0,
-          hasOpen: false,
-          latestSaleAt: 0,
-        });
-      }
-      const g = map.get(key)!;
-      g.sales.push(cs);
-      g.totalAmount += cs.amount;
-      g.totalPaid   += cs.amount_paid;
-      const ts = new Date(cs.created_at).getTime();
-      if (ts > g.latestSaleAt) g.latestSaleAt = ts;
-      if (cs.status === "pending" || cs.status === "partial") {
-        const returns = creditReturns[cs.id] || [];
-        g.totalOutstanding += owedByCustomer(cs, returns);
-        g.hasOpen = g.hasOpen || g.totalOutstanding > 0;
-      }
-    }
-    for (const g of map.values()) {
-      g.sales.sort((a, b) =>
-        new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-      );
-    }
-    // Newest activity first — regardless of whether the group is settled or open.
-    return [...map.values()].sort((a, b) => b.latestSaleAt - a.latestSaleAt);
-  }
-
-  // Returns each item with the quantity still owed after returns,
-function getOutstandingItems(cs: CreditSale): { name: string; quantity: number; total: number }[] {
-  const returnsForSale = creditReturns[cs.id] || [];
-  const returnedMap: Record<string, number> = {};
-  for (const ret of returnsForSale) {
-    if (ret.product_id) {
-      returnedMap[ret.product_id] = (returnedMap[ret.product_id] || 0) + ret.quantity_returned;
-    }
-  }
-
-  return cs.items
-    .map(item => {
-      const alreadyReturned = returnedMap[item.product_id] || 0;
-      const remaining = item.quantity - alreadyReturned;
-      if (remaining <= 0) return null;
-
-      const soldPrice =
-        item.quantity > 0
-          ? Math.round(item.subtotal / item.quantity)
-          : item.unit_price;
-
-      return {
-        name:     displayItemName(item, productAttrs),   // ← this is what shows on card + statement
-        quantity: remaining,
-        total:    remaining * soldPrice,
-      };
-    })
-    .filter((x): x is NonNullable<typeof x> => x !== null);
-}
-
-function displayItemName(
-  item: { product_id: string; product_name: string },
-  attrsMap: Record<string, {
-    base_name: string;
-    attributes: { [k: string]: string | undefined } | null | undefined;
-  }>,
-): string {
-  const stored = item.product_name || "";
-  const meta   = attrsMap[item.product_id];
-  const base   = meta?.base_name || stored;
-
-  // Already variant-aware — trust it.
-  if (stored && stored !== base && stored.startsWith(base)) return stored;
-  if (stored.includes(" · ")) return stored;
-
-  const a = meta?.attributes;
-  if (!a) return stored || base;
-
-  const bits: string[] = [];
-  if (a.Size)  bits.push(a.Size);
-  if (a.Color) bits.push(a.Color);
-  for (const [k, v] of Object.entries(a)) {
-    if (k === "Size" || k === "Color") continue;
-    if (v) bits.push(`${k}: ${v}`);
-  }
-
-  return bits.length ? `${base} · ${bits.join(" · ")}` : (stored || base);
-}
-
-
-// How much the SHOP owes the CUSTOMER on a single sale.
-// Positive only when the customer has paid more than their current balance
-// (i.e. a return pushed the balance below zero and we haven't refunded yet).
-function getShopOwesForSale(sale: CreditSale): number {
-  return owedByShop(sale, creditReturns[sale.id] || []);
-}
-
-function getGroupShopOwes(group: CustomerCreditGroup): number {
-  return group.sales.reduce((sum, s) => sum + getShopOwesForSale(s), 0);
-}
 
   async function handleSendStatement() {
     if (!sendStmtGroup || !shop) return;
@@ -2169,7 +976,7 @@ function getGroupShopOwes(group: CustomerCreditGroup): number {
     const openSales = sendStmtGroup.sales.filter(cs => cs.status === "pending" || cs.status === "partial");
     
     // ── Compute outstanding items for each sale ──
-    const allItems = openSales.flatMap(cs => getOutstandingItems(cs));
+    const allItems = openSales.flatMap(cs => getOutstandingItems(cs, creditReturns, productAttrs));
     const totalAmount = openSales.reduce((s, cs) => s + cs.amount, 0);   // original invoice
       const totalReturned = openSales.reduce((s, cs) => {
         const returns = creditReturns[cs.id] || [];
@@ -2224,249 +1031,17 @@ function getGroupShopOwes(group: CustomerCreditGroup): number {
     }
   }
 
-  // ── PIN keypad render helper ──────────────────────────────────────────
-  const PinKeypad = ({
-    selectedAgent, pin, setPin, pinError, setPinError, pinShake, setPinShake, processing, onVerify,
-  }: {
-    selectedAgent: ShopAgent; pin: string; setPin: (v: string) => void;
-    pinError: string; setPinError: (v: string) => void;
-    pinShake: boolean; setPinShake: (v: boolean) => void;
-    processing: boolean; onVerify: (agent: ShopAgent) => void;
-  }) => {
-    const handleDigit = (d: string) => {
-      if (pinIsLocked || processing) return;
-      if (pin.length >= 4) return;
-      const newPin = pin + d;
-      setPin(newPin);
-      if (newPin.length === 4) {
-        if (newPin !== selectedAgent.pin) {
-          recordPinFail();
-          setPinError("Incorrect PIN. Try again.");
-          setPinShake(true);
-          setTimeout(() => { setPinShake(false); setPin(""); }, 400);
-        } else {
-          setPinError("");
-          resetPinLockout();
-          onVerify(selectedAgent);
-        }
-      }
-    };
-
-    const handleBackspace = () => {
-      if (pinIsLocked || processing) return;
-      setPin(pin.slice(0, -1));
-      setPinError("");
-    };
-
-    // ── Physical keyboard binding — re-binds each render to see fresh state ──
-    useEffect(() => {
-      const onKey = (e: KeyboardEvent) => {
-        const el = e.target as HTMLElement | null;
-        if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
-
-        if (e.key === "Escape") {
-          e.preventDefault();
-          setPin(""); setPinError("");
-          return;
-        }
-        if (e.key === "Backspace") { e.preventDefault(); handleBackspace(); return; }
-        if (/^[0-9]$/.test(e.key))  { e.preventDefault(); handleDigit(e.key); }
-      };
-      window.addEventListener("keydown", onKey);
-      return () => window.removeEventListener("keydown", onKey);
-    });
-
-    return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 0 }}>
-        <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.07em", textAlign: "center", marginBottom: 12 }}>
-          PIN for {selectedAgent.agent.name}
-        </div>
-    
-        {pinIsLocked && (
-          <div style={{ display: "flex", alignItems: "center", gap: 10, background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 10, padding: "11px 14px", marginBottom: 12 }}>
-            <span style={{ fontSize: 18 }}>🔒</span>
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 700, color: "#ef4444", fontFamily: theme.font.mono }}>Too many wrong PINs</div>
-              <div style={{ fontSize: 11, color: "#f87171", marginTop: 2, fontFamily: theme.font.mono }}>Try again in {pinModalCountdown}s</div>
-            </div>
-          </div>
-        )}
-    
-        {!pinIsLocked && pinModalFails >= 3 && (
-          <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: "#fbbf24", background: "rgba(234,179,8,0.07)", border: "1px solid rgba(234,179,8,0.2)", borderRadius: 8, padding: "8px 12px", marginBottom: 10, textAlign: "center" }}>
-            ⚠ {PIN_MAX_FAILS - pinModalFails} attempt{PIN_MAX_FAILS - pinModalFails !== 1 ? "s" : ""} left before lockout
-          </div>
-        )}
-    
-        <div className={pinShake ? "shake" : ""} style={{ display: "flex", gap: 10, justifyContent: "center", marginBottom: 14, opacity: pinIsLocked ? 0.35 : 1 }}>
-          {[0, 1, 2, 3].map(i => (
-            <div key={i} style={{ width: 44, height: 54, border: `2px solid ${i < pin.length ? "rgba(6,182,212,0.5)" : "rgba(255,255,255,0.1)"}`, borderRadius: 10, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "DM Mono, monospace", fontSize: 24, fontWeight: 700, background: i < pin.length ? "rgba(6,182,212,0.08)" : "transparent", transition: "all 0.15s" }}>
-              {i < pin.length ? "●" : ""}
-            </div>
-          ))}
-        </div>
-    
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 8, maxWidth: 280, margin: "0 auto", width: "100%" }}>
-          {["1","2","3","4","5","6","7","8","9","","0","⌫"].map(k => (
-            <button key={k} disabled={!k || processing || pinIsLocked}
-              onClick={() => {
-                if (pinIsLocked) return;
-                if (k === "⌫") handleBackspace();
-                else if (k) handleDigit(k);
-              }}
-              style={{ height: 50, border: `1px solid ${k ? "rgba(255,255,255,0.1)" : "transparent"}`, borderRadius: 10, background: k ? "rgba(255,255,255,0.04)" : "transparent", color: k === "⌫" ? theme.accent.red : theme.text.primary, fontFamily: "DM Mono, monospace", fontSize: k === "⌫" ? 18 : 20, fontWeight: 600, cursor: (k && !pinIsLocked) ? "pointer" : "default", opacity: pinIsLocked ? 0.35 : 1 }}>
-              {k}
-            </button>
-          ))}
-        </div>
-    
-        {/*
-          Single reserved slot — hint, error, and processing share one fixed
-          height so the modal never resizes while the user is typing.
-        */}
-        <div style={{ minHeight: 52, marginTop: 10, display: "flex", alignItems: "center", justifyContent: "center" }}>
-          {processing ? (
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: 14, background: "rgba(255,255,255,0.03)", borderRadius: 10, color: theme.text.muted, fontFamily: theme.font.mono, fontSize: 13, width: "100%" }}>
-              <span style={{ width: 14, height: 14, border: "2px solid rgba(255,255,255,0.2)", borderTopColor: "#fff", borderRadius: "50%", display: "inline-block", animation: "spin 0.7s linear infinite" }} />
-              Saving...
-            </div>
-          ) : pinError && !pinIsLocked ? (
-            <div style={{ width: "100%", color: theme.accent.red, fontSize: 11, fontFamily: theme.font.mono, background: "rgba(248,113,113,0.08)", border: "1px solid rgba(248,113,113,0.2)", borderRadius: 8, padding: "8px 12px", textAlign: "center" }}>
-              ⚠ {pinError}
-            </div>
-          ) : !isMobile && !pinIsLocked ? (
-            <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, opacity: 0.75, letterSpacing: "0.02em", textAlign: "center" }}>
-              ⌨️ Type digits · ⌫ Backspace · Esc to clear
-            </div>
-          ) : null}
-        </div>
-      </div>
-    );
- }
-
-  // ── Agent selector render helper ──────────────────────────────────────
-  const AgentList = ({ onSelect }: { onSelect: (sa: ShopAgent) => void }) => (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      {agents.map(sa => (
-        <button key={sa.id} onClick={() => onSelect(sa)}
-          style={{ padding: "11px 14px", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 11, background: "rgba(255,255,255,0.02)", cursor: "pointer", display: "flex", alignItems: "center", gap: 12, textAlign: "left" }}>
-          <div style={{ width: 36, height: 36, borderRadius: "50%", background: "rgba(6,182,212,0.1)", border: "1px solid rgba(6,182,212,0.2)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700, fontSize: 14, color: theme.accent.cyan, flexShrink: 0 }}>
-            {sa.agent.avatar || sa.agent.name.charAt(0).toUpperCase()}
-          </div>
-          <div>
-            <div style={{ fontSize: 13, fontWeight: 600, color: theme.text.primary }}>{sa.agent.name}</div>
-            <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 1 }}>{sa.agent.agent_id}</div>
-          </div>
-        </button>
-      ))}
-    </div>
-  );
-
-    // ── Mini PIN modal — overlays the parent modal ────────────────────────
-  // Renders the existing PinKeypad inside its own overlay so the parent
-  // modal doesn't have to expand. Auto-focuses a non-input container so
-  // window-level digit/Backspace/Escape keys route to the keypad.
-  const PinModal = ({
-    agent, pin, setPin, pinError, setPinError, pinShake, setPinShake,
-    processing, onVerify, onClose, title, subtitle,
-  }: {
-    agent: ShopAgent;
-    pin: string; setPin: (v: string) => void;
-    pinError: string; setPinError: (v: string) => void;
-    pinShake: boolean; setPinShake: (v: boolean) => void;
-    processing: boolean;
-    onVerify: (agent: ShopAgent) => void;
-    onClose: () => void;
-    title?: string;
-    subtitle?: string;
-  }) => {
-    const containerRef = useRef<HTMLDivElement>(null);
-
-    useEffect(() => {
-      // Blur any focused input in the parent modal so keydown events
-      // don't get swallowed by it, then focus our own container.
-      const active = document.activeElement as HTMLElement | null;
-      if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
-        active.blur();
-      }
-      containerRef.current?.focus();
-    }, []);
-
-    return (
-      <div
-        onClick={e => { if (e.target === e.currentTarget && !processing) onClose(); }}
-        style={{
-          position: "fixed", inset: 0, zIndex: 60,
-          background: theme.bg.overlay,
-          display: "flex", alignItems: "center", justifyContent: "center",
-          padding: "0 16px",
-        }}
-      >
-        <div
-          ref={containerRef}
-          tabIndex={-1}
-          onClick={e => e.stopPropagation()}
-          style={{
-            background: theme.bg.card,
-            border: `1px solid ${theme.border.default}`,
-            borderRadius: 20,
-            padding: "24px 20px 28px",
-            width: "100%", maxWidth: 460,
-            display: "flex", flexDirection: "column", gap: 16,
-            maxHeight: "90vh", overflowY: "auto",
-            outline: "none",
-          }}
-        >
-          {/* Header — unchanged */}
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: isMobile ? 15 : 16 }}>
-                {title ?? "Confirm PIN"}
-              </div>
-              {subtitle && (
-                <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {subtitle}
-                </div>
-              )}
-            </div>
-            <button
-              onClick={onClose}
-              disabled={processing}
-              aria-label="Cancel"
-              style={{
-                background: "rgba(255,255,255,0.05)",
-                border: `1px solid ${theme.border.default}`,
-                borderRadius: 8, width: 30, height: 30,
-                color: theme.text.muted, fontSize: 15,
-                cursor: processing ? "not-allowed" : "pointer",
-                display: "flex", alignItems: "center", justifyContent: "center",
-                flexShrink: 0, padding: 0, lineHeight: 1,
-                opacity: processing ? 0.5 : 1,
-              }}
-            >✕</button>
-          </div>
-    
-          <PinKeypad
-            selectedAgent={agent}
-            pin={pin} setPin={setPin}
-            pinError={pinError} setPinError={setPinError}
-            pinShake={pinShake} setPinShake={setPinShake}
-            processing={processing}
-            onVerify={onVerify}
-          />
-        </div>
-      </div>
-    );
-  };
 
   // ── Tab labels ────────────────────────────────────────────────────────
     // ── Tab labels ────────────────────────────────────────────────────────
-  const tabs: { key: ActiveTab; label: string }[] = [
-    { key: "credit",   label: `📝 Credit (${openCredit.length})` },
-    { key: "expenses", label: `💸 Expenses (${expenses.length})` },
-    { key: "outsourced", label: "🏬 Outsourced" },
-    { key: "requests", label: `📋 Requests${pendingCount > 0 ? ` (${pendingCount})` : ""}` },
-  ];
+ const counts = useActivityCounts(shop?.id);
+
+const tabs: { key: ActiveTab; label: string }[] = [
+  { key: "credit",     label: `📝 Credit (${counts.openCredit})` },
+  { key: "expenses",   label: `💸 Expenses (${counts.expenses})` },
+  { key: "outsourced", label: "🏬 Outsourced" },
+  { key: "requests",   label: `📋 Requests${counts.pendingRequests > 0 ? ` (${counts.pendingRequests})` : ""}` },
+];
 
   return (
     <div style={{ minHeight: "100vh", background: theme.bg.base, color: theme.text.primary, fontFamily: theme.font.body }}>
@@ -2474,12 +1049,7 @@ function getGroupShopOwes(group: CustomerCreditGroup): number {
         
         @keyframes slideUp { from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:translateY(0)} }
         @keyframes spin    { to{transform:rotate(360deg)} }
-        @keyframes shake   { 0%,100%{transform:translateX(0)} 20%,60%{transform:translateX(-7px)} 40%,80%{transform:translateX(7px)} }
-        .req-card { transition: background 0.15s; }
-        .req-card:hover { background: rgba(255,255,255,0.03) !important; }
-        .exp-row  { transition: background 0.12s; }
-        .exp-row:hover { background: rgba(255,255,255,0.03) !important; }
-        .shake { animation: shake 0.35s ease; }
+        
        /* ── Return modal: vh → dvh fallback ─────────────────────────────
    vh is the universal baseline. dvh overrides it on browsers that
    support it (Safari 15.4+, Chrome 108+) so the sheet tracks the
@@ -2556,522 +1126,13 @@ ${theme.kiCss}
       {/* All writes use SECURITY DEFINER RPCs — no auth session banner needed */}
 
       {/* ══ REQUESTS TAB ══ */}
-      {activeTab === "requests" && (
-        <>
-          {/* New Request Form (bottom sheet) */}
-          {showForm && (
-            <div
-              style={{ position: "fixed", inset: 0, background: theme.bg.overlay, backdropFilter: "blur(6px)", zIndex: 100, display: "flex", alignItems: "flex-end" }}
-              onClick={() => { setShowForm(false); resetForm(); }}>
-              <div
-                style={{ width: "100%", background: theme.bg.modal, borderRadius: "20px 20px 0 0", padding: "24px 20px 40px", animation: "slideUp 0.25s ease", maxHeight: "90vh", overflowY: "auto" }}
-                onClick={e => e.stopPropagation()}>
-                <div style={{ width: 36, height: 4, borderRadius: 2, background: theme.border.default, margin: "0 auto 20px" }} />
-                <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 18, marginBottom: 20 }}>New Request</div>
+      {activeTab === "requests" && <RequestsTab />}
 
-                <div style={{ display: "grid", gridTemplateColumns: isTablet ? "1fr 1fr" : "repeat(4,1fr)", gap: 8, marginBottom: 20 }}>
-                  {REQUEST_TYPES.map(rt => (
-                    <div key={rt.value} onClick={() => { setType(rt.value); setProductId(""); setQuantity(""); }}
-                      style={{ padding: "12px", borderRadius: 12, border: `1px solid ${type === rt.value ? rt.color : "rgba(255,255,255,0.08)"}`, background: type === rt.value ? `${rt.color}14` : "rgba(255,255,255,0.02)", cursor: "pointer", transition: "all 0.15s" }}>
-                      <div style={{ fontSize: 20, marginBottom: 4 }}>{rt.icon}</div>
-                      <div style={{ fontSize: 12, fontWeight: 600, color: type === rt.value ? rt.color : theme.text.primary }}>{rt.label}</div>
-                      <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 2, lineHeight: 1.4 }}>{rt.desc}</div>
-                    </div>
-                  ))}
-                </div>
-
-                {needsProduct && (
-                  <div style={{ marginBottom: 14 }}>
-                    <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, marginBottom: 6, textTransform: "uppercase", letterSpacing: "0.06em" }}>Product</div>
-                    <select value={productId} onChange={e => setProductId(e.target.value)}
-                      style={{ width: "100%", background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 10, padding: "12px 14px", color: theme.text.primary, fontFamily: theme.font.mono, fontSize: 13, outline: "none" } as React.CSSProperties}>
-                      <option value="" style={{ background: theme.bg.card, color: theme.text.muted }}>Select a product...</option>
-                      {products.map(p => (
-                        <option key={p.id} value={p.id} style={{ background: theme.bg.card, color: theme.text.primary }}>{p.name}{p.sku ? ` (${p.sku})` : ""}</option>
-                      ))}
-                      {type === "demand_report" && (
-                        <option value="__other__" style={{ background: theme.bg.card, color: theme.text.primary }}>Other (not in my stock)</option>
-                      )}
-                    </select>
-                  </div>
-                )}
-
-                {needsQty && (
-                  <div style={{ marginBottom: 14 }}>
-                    <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, marginBottom: 6, textTransform: "uppercase", letterSpacing: "0.06em" }}>
-                      {type === "damage_report" ? "Units Damaged / Lost" : "Quantity Requested"}
-                    </div>
-                    <input type="text" inputMode="numeric" value={quantity}
-                      onChange={e => setQuantity(sanitizeInteger(e.target.value, 9999))}
-                      placeholder="Enter quantity..."
-                      style={{ width: "100%", background: theme.bg.input, border: `1px solid ${theme.border.default}`, borderRadius: 10, padding: "12px 14px", color: theme.text.primary, fontFamily: theme.font.mono, fontSize: 13, outline: "none", boxSizing: "border-box" }} />
-                  </div>
-                )}
-
-                <div style={{ marginBottom: 20 }}>
-                  <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, marginBottom: 6, textTransform: "uppercase", letterSpacing: "0.06em" }}>
-                    {type === "message" ? "Your Message" : "Additional Details"}
-                  </div>
-                  <textarea value={message} onChange={e => setMessage(sanitizeText(e.target.value, 500))} maxLength={500} rows={3}
-                    placeholder={type === "stock_request" ? "e.g. Running very low, customers asking daily..." : type === "damage_report" ? "e.g. Dropped during delivery, packaging broken..." : type === "demand_report" ? "e.g. At least 10 customers asked for this today..." : "Type your message here..."}
-                    style={{ width: "100%", background: theme.bg.input, border: `1px solid ${theme.border.default}`, borderRadius: 10, padding: "12px 14px", color: theme.text.primary, fontFamily: theme.font.mono, fontSize: 13, outline: "none", resize: "none", boxSizing: "border-box", lineHeight: 1.6 }} />
-                </div>
-
-                {formError && formError !== "__NO_AUTH__" && (
-                  <div style={{ background: "rgba(248,113,113,0.1)", border: "1px solid rgba(248,113,113,0.25)", borderRadius: 10, padding: "10px 14px", color: "#f87171", fontFamily: theme.font.mono, fontSize: 12, marginBottom: 16 }}>⚠ {formError}</div>
-                )}
-                {formError === "__NO_AUTH__" && (
-                  <div style={{ background: "rgba(248,113,113,0.08)", border: "1px solid rgba(248,113,113,0.3)", borderRadius: 12, padding: "14px 16px", marginBottom: 16 }}>
-                    <div style={{ fontFamily: theme.font.display, fontWeight: 700, fontSize: 13, color: "#f87171", marginBottom: 6 }}>🔐 Session expired or shop not provisioned</div>
-                    <div style={{ fontFamily: theme.font.mono, fontSize: 11, color: "#fca5a5", lineHeight: 1.6, marginBottom: 12 }}>
-                      Your shop's authentication token is missing or has expired.<br />
-                      Log out and log back in to restore it. If the problem persists, ask your owner to re-provision this shop from the owner dashboard.
-                    </div>
-                    <button onClick={() => { setShowForm(false); resetForm(); logout(); }}
-                      style={{ width: "100%", background: "rgba(239,68,68,0.15)", border: "1px solid rgba(239,68,68,0.35)", borderRadius: 9, padding: "10px 0", color: "#f87171", fontFamily: theme.font.display, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
-                      Log Out &amp; Re-login
-                    </button>
-                  </div>
-                )}
-                {successMsg && <div style={{ background: "rgba(52,211,153,0.1)", border: "1px solid rgba(52,211,153,0.25)", borderRadius: 10, padding: "10px 14px", color: "#34d399", fontFamily: theme.font.mono, fontSize: 12, marginBottom: 16 }}>✓ {successMsg}</div>}
-
-                <div style={{ display: "flex", gap: 10 }}>
-                  <button onClick={() => { setShowForm(false); resetForm(); }} disabled={submitting}
-                    style={{ flex: 1, background: "none", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 12, padding: 14, color: theme.text.muted, fontFamily: theme.font.mono, fontSize: 13, cursor: "pointer" }}>
-                    Cancel
-                  </button>
-                  <button onClick={handleSubmit} disabled={submitting}
-                    style={{ flex: 2, background: submitting ? "rgba(6,182,212,0.3)" : "linear-gradient(135deg,#06b6d4,#0891b2)", border: "none", borderRadius: 12, padding: 14, color: "#fff", fontFamily: theme.font.display, fontWeight: 700, fontSize: 15, cursor: submitting ? "not-allowed" : "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
-                    {submitting ? <><span style={{ width: 14, height: 14, border: "2px solid rgba(255,255,255,0.3)", borderTopColor: "#fff", borderRadius: "50%", display: "inline-block", animation: "spin 0.7s linear infinite" }} /> Sending...</> : "Send Request"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div style={{ padding: "16px 16px 100px", display: "flex", flexDirection: "column", gap: 10 }}>
-
-            {/* Centered new request button */}
-            <div style={{ display: "flex", justifyContent: "center" }}>
-              <button
-                onClick={() => { setShowForm(true); resetForm(); }}
-                style={{ padding: "9px 20px", background: "linear-gradient(135deg,#06b6d4,#0891b2)", border: "none", borderRadius: 50, color: "#fff", fontFamily: theme.font.display, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
-                + New Request
-              </button>
-            </div>
-
-            {/* Queued offline requests */}
-            {queuedItems.filter(i => "requestType" in i).map(i => {
-              const q = i as QueuedRequest;
-              const rt = REQUEST_TYPES.find(r => r.value === q.requestType) ?? REQUEST_TYPES[3];
-              return (
-                <div key={q.id} style={{ background: "rgba(251,191,36,0.05)", border: "1px solid rgba(251,191,36,0.25)", borderRadius: 14, padding: "14px 16px" }}>
-                  <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
-                    <div style={{ width: 38, height: 38, borderRadius: 10, background: "rgba(251,191,36,0.12)", border: "1px solid rgba(251,191,36,0.3)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 18, flexShrink: 0 }}>
-                      {rt.icon}
-                    </div>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 4 }}>
-                        <div style={{ fontSize: 13, fontWeight: 600, color: "#fbbf24" }}>{rt.label}</div>
-                        <span style={{ fontSize: 9, fontFamily: theme.font.mono, fontWeight: 700, color: "#fbbf24", background: "rgba(251,191,36,0.12)", border: "1px solid rgba(251,191,36,0.3)", borderRadius: 20, padding: "2px 8px" }}>QUEUED</span>
-                      </div>
-                      {q.productName && (
-                        <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, marginBottom: 3 }}>
-                          📦 {q.productName}{q.quantity != null && <span style={{ color: theme.text.secondary }}> · {q.quantity} units</span>}
-                        </div>
-                      )}
-                      <div style={{ fontSize: 12, color: theme.text.secondary, lineHeight: 1.5 }}>{q.message}</div>
-                      <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 6 }}>Will sync when connection returns</div>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-
-            {loading ? (
-              <div style={{ textAlign: "center", padding: "60px 0", color: theme.text.muted, fontFamily: theme.font.mono, fontSize: 13 }}>
-                <div style={{ width: 24, height: 24, border: "2px solid rgba(6,182,212,0.2)", borderTopColor: "#06b6d4", borderRadius: "50%", animation: "spin 0.8s linear infinite", margin: "0 auto 12px" }} />
-                Loading requests...
-              </div>
-            ) : requests.length === 0 && queuedItems.filter(i => "requestType" in i).length === 0 ? (
-              <div style={{ textAlign: "center", padding: "60px 16px", color: theme.text.muted }}>
-                <div style={{ fontSize: 48, marginBottom: 12, opacity: 0.3 }}>📋</div>
-                <div style={{ fontFamily: theme.font.display, fontWeight: 700, fontSize: 16, marginBottom: 6 }}>No requests yet</div>
-                <div style={{ fontFamily: theme.font.mono, fontSize: 12, lineHeight: 1.7 }}>
-                  Tap the button above to send stock requests,<br />report damage, or message your owner.
-                </div>
-              </div>
-            ) : requests.map(req => {
-              const rt = REQUEST_TYPES.find(r => r.value === req.type)!;
-              const isExpanded = expandedId === req.id;
-              const hasReply   = !!req.owner_reply;
-              return (
-                <div key={req.id} className="req-card" onClick={() => setExpandedId(isExpanded ? null : req.id)}
-                  style={{ background: theme.bg.card, border: `1px solid ${req.status === "approved" ? "rgba(52,211,153,0.2)" : req.status === "rejected" ? "rgba(248,113,113,0.2)" : "rgba(255,255,255,0.08)"}`, borderRadius: 14, padding: "14px 16px", cursor: "pointer" }}>
-                  <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
-                    <div style={{ width: 38, height: 38, borderRadius: 10, background: `${rt.color}14`, border: `1px solid ${rt.color}30`, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 18, flexShrink: 0 }}>
-                      {rt.icon}
-                    </div>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 4 }}>
-                        <div style={{ fontSize: 13, fontWeight: 600, color: rt.color }}>{rt.label}</div>
-                        {statusBadge(req.status)}
-                      </div>
-                      {req.product_name && (
-                        <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, marginBottom: 3 }}>
-                          📦 {req.product_name}
-                          {req.quantity != null && <span style={{ color: theme.text.secondary }}> · {req.quantity} units</span>}
-                        </div>
-                      )}
-                      <div style={{ fontSize: 12, color: theme.text.secondary, lineHeight: 1.5, overflow: isExpanded ? "visible" : "hidden", textOverflow: "ellipsis", whiteSpace: isExpanded ? "normal" : "nowrap" }}>
-                        {req.message}
-                      </div>
-                    </div>
-                  </div>
-                  {isExpanded && (
-                    <div style={{ marginTop: 14, paddingTop: 14, borderTop: "1px solid rgba(255,255,255,0.06)" }}>
-                      {hasReply ? (
-                        <div style={{ background: req.status === "approved" ? "rgba(52,211,153,0.06)" : "rgba(248,113,113,0.06)", border: `1px solid ${req.status === "approved" ? "rgba(52,211,153,0.15)" : "rgba(248,113,113,0.15)"}`, borderRadius: 10, padding: "10px 14px", marginBottom: 10 }}>
-                          <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginBottom: 4, textTransform: "uppercase", letterSpacing: "0.06em" }}>Owner's Reply</div>
-                          <div style={{ fontSize: 13, lineHeight: 1.6, color: theme.text.primary }}>{req.owner_reply}</div>
-                        </div>
-                      ) : req.status === "pending" ? (
-                        <div style={{ fontSize: 12, fontFamily: theme.font.mono, color: theme.text.muted, fontStyle: "italic", marginBottom: 10 }}>⏳ Waiting for owner to respond...</div>
-                      ) : null}
-                      <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted }}>
-                        Sent {timeAgo(req.created_at)}{req.updated_at !== req.created_at && ` · Updated ${timeAgo(req.updated_at)}`}
-                      </div>
-                    </div>
-                  )}
-                  {!isExpanded && hasReply && (
-                    <div style={{ marginTop: 8, fontSize: 10, fontFamily: theme.font.mono, color: req.status === "approved" ? "#34d399" : "#f87171" }}>
-                      💬 Owner replied — tap to read
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </>
-      )}
      {/* ══ EXPENSES TAB ══ */}
-{activeTab === "expenses" && (
-  <div style={{ padding: isMobile ? "16px 16px 100px" : "24px 40px 100px", display: "flex", flexDirection: "column", gap: 14 }}>
-
-    {/* ── Sub-tabs ── */}
-    <div style={{ display: "flex", gap: 0, borderBottom: `1px solid ${theme.border.default}` }}>
-      {(["list", "charts"] as const).map(k => (
-        <button key={k} onClick={() => setExpSubTab(k)}
-          style={{
-            padding: "10px 16px", border: "none",
-            borderBottom: `2px solid ${expSubTab === k ? theme.accent.cyan : "transparent"}`,
-            background: "transparent",
-            color: expSubTab === k ? theme.accent.cyan : theme.text.muted,
-            fontFamily: theme.font.mono, fontSize: 12,
-            fontWeight: expSubTab === k ? 700 : 500,
-            cursor: "pointer",
-          }}>
-          {k === "list" ? "📋 List" : "📊 Charts"}
-        </button>
-      ))}
-    </div>
-
-    {expSubTab === "charts" ? (
-      <ExpensesCharts
-        expenses={expenses}
-        range={expChartsRange}
-        setRange={setExpChartsRange}
-        theme={theme}
-        isMobile={isMobile}
-        fmt={fmt}
-      />
-    ) : (
-    <>
-
-    {/* Log Expense button */}
-    <div style={{ display: "flex", justifyContent: "center" }}>
-      <button onClick={() => setLogOpen(true)}
-        style={{ padding: "9px 20px", background: "rgba(248,113,113,0.12)", border: "1px solid rgba(248,113,113,0.35)", borderRadius: 50, color: "#f87171", fontFamily: theme.font.display, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
-        + Log Expense
-      </button>
-    </div>
-
-    {/* Summary card */}
-    <div style={{ background: theme.bg.card, border: "1px solid rgba(248,113,113,0.2)", borderRadius: 14, padding: "16px 18px" }}>
-      <div style={{ fontSize: 9, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.07em", marginBottom: 8 }}>
-        Total{filteredExpenses.length !== expenses.length ? " (filtered)" : ""} Expenses
-      </div>
-      <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: isMobile ? 22 : 26, color: theme.accent.red }}>
-        {fmt(filteredExpTotal)}
-      </div>
-      <div style={{ fontSize: 9, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 4 }}>
-        {filteredExpenses.length} record{filteredExpenses.length !== 1 ? "s" : ""}
-        {filteredExpenses.length !== expenses.length && (
-          <> · <span style={{ opacity: 0.6 }}>of {expenses.length} total ({fmt(totalExpenses)})</span></>
-        )}
-      </div>
-      {filteredExpTotal > 0 && filteredExtTotal > 0 && (
-        <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${theme.border.default}`, display: "flex", flexDirection: "column", gap: 4 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, fontFamily: theme.font.mono }}>
-            <span style={{ color: theme.text.muted }}>🏪 Shop-funded</span>
-            <span style={{ color: theme.accent.red }}>{fmt(filteredShopTotal)}</span>
-          </div>
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, fontFamily: theme.font.mono }}>
-            <span style={{ color: "#c084fc" }}>👤 Owner / loan / other</span>
-            <span style={{ color: "#c084fc" }}>{fmt(filteredExtTotal)}</span>
-          </div>
-        </div>
-      )}
-    </div>
-
-    {/* Filter bar */}
-    <div style={{ display: "flex", flexDirection: "column", gap: 10, background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 12, padding: "12px 14px" }}>
-      {/* Row 1 — search + source */}
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        <div style={{ position: "relative", flex: 1, minWidth: isMobile ? "100%" : 220 }}>
-          <span style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", fontSize: 13, opacity: 0.4, pointerEvents: "none" }}>🔍</span>
-          <input
-            type="text"
-            value={expSearch}
-            onChange={e => setExpSearch(e.target.value)}
-            placeholder="Search description, person, amount…"
-            style={{
-              width: "100%", boxSizing: "border-box",
-              padding: "9px 12px 9px 32px",
-              background: theme.bg.input,
-              border: `1px solid ${theme.border.default}`,
-              borderRadius: 9,
-              color: theme.text.primary,
-              fontFamily: theme.font.mono,
-              fontSize: 12,
-              outline: "none",
-            }}
-          />
-        </div>
-        <select
-          value={expSourceFilter}
-          onChange={e => setExpSourceFilter(e.target.value as any)}
-          style={{
-            background: theme.bg.input, border: `1px solid ${theme.border.default}`,
-            borderRadius: 9, padding: "9px 12px", color: theme.text.primary,
-            fontFamily: theme.font.mono, fontSize: 12, outline: "none",
-            cursor: "pointer", minWidth: 130,
-          }}>
-          <option value="all">All sources</option>
-          <option value="shop">🏪 Shop</option>
-          <option value="owner">👤 Owner</option>
-          <option value="loan">🏦 Loan</option>
-          <option value="other">✏️ Other</option>
-        </select>
-      </div>
-
-      {/* Row 2 — date chips */}
-      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-        <span style={{ fontSize: 9, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.06em", paddingRight: 4 }}>
-          Date
-        </span>
-        {([
-          { key: "all",   label: "All time"   },
-          { key: "today", label: "Today"      },
-          { key: "week",  label: "This week"  },
-          { key: "month", label: "This month" },
-          { key: "year",  label: "This year"  },
-        ] as const).map(({ key, label }) => {
-          const active = expDateFilter === key;
-          return (
-            <button key={key} type="button"
-              onClick={() => { setExpDateFilter(key); setExpMonthFilter(""); }}
-              style={{
-                padding: "5px 10px", borderRadius: 20,
-                border: `1px solid ${active ? theme.accent.cyan : theme.border.default}`,
-                background: active ? "rgba(6,182,212,0.12)" : "transparent",
-                color: active ? theme.accent.cyan : theme.text.muted,
-                fontFamily: theme.font.mono, fontSize: 11, fontWeight: active ? 700 : 500,
-                cursor: "pointer",
-              }}>
-              {label}
-            </button>
-          );
-        })}
-        {/* Specific month chip (native input overlaid) */}
-        <div style={{
-          position: "relative",
-          padding: "5px 10px", borderRadius: 20,
-          border: `1px solid ${expDateFilter === "specific" && expMonthFilter ? theme.accent.cyan : theme.border.default}`,
-          background: expDateFilter === "specific" && expMonthFilter ? "rgba(6,182,212,0.12)" : "transparent",
-          color: expDateFilter === "specific" && expMonthFilter ? theme.accent.cyan : theme.text.muted,
-          fontFamily: theme.font.mono, fontSize: 11,
-          fontWeight: expDateFilter === "specific" && expMonthFilter ? 700 : 500,
-          cursor: "pointer", overflow: "hidden",
-          display: "inline-flex", alignItems: "center", gap: 4,
-        }}>
-          📅 {expMonthFilter
-            ? new Date(expMonthFilter + "-01").toLocaleDateString("en-KE", { month: "short", year: "numeric" })
-            : "Month"}
-          <input
-            type="month"
-            value={expMonthFilter}
-            onChange={e => {
-              setExpMonthFilter(e.target.value);
-              setExpDateFilter(e.target.value ? "specific" : "all");
-            }}
-            style={{ position: "absolute", inset: 0, width: "100%", height: "100%", opacity: 0, cursor: "pointer", border: "none", padding: 0, margin: 0 }}
-          />
-        </div>
-      </div>
-    </div>
-
-    {/* Queued offline expenses — UNCHANGED */}
-    {queuedItems.filter(i => "loggedBy" in i).map(i => {
-      const q = i as QueuedExpense;
-      return (
-        <div key={q.id} style={{ background: "rgba(251,191,36,0.05)", border: "1px solid rgba(251,191,36,0.25)", borderRadius: 14, padding: "14px 16px", display: "flex", alignItems: "center", gap: 12 }}>
-          <div style={{ width: 36, height: 36, borderRadius: 10, background: "rgba(251,191,36,0.12)", border: "1px solid rgba(251,191,36,0.3)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 16, flexShrink: 0 }}>⏳</div>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontWeight: 600, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{q.description}</div>
-            <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 2 }}>
-              {q.loggedByName} · <span style={{ color: "#fbbf24" }}>queued offline</span>
-            </div>
-          </div>
-          <div style={{ fontFamily: theme.font.mono, fontWeight: 700, fontSize: 14, color: "#fbbf24", flexShrink: 0 }}>{fmt(q.amount)}</div>
-        </div>
-      );
-    })}
-
-    {/* Body states */}
-    {expLoading ? (
-      <div style={{ textAlign: "center", padding: "40px 0" }}>
-        <div style={{ width: 22, height: 22, border: "3px solid rgba(248,113,113,0.2)", borderTopColor: theme.accent.red, borderRadius: "50%", animation: "spin 0.8s linear infinite", margin: "0 auto" }} />
-      </div>
-    ) : expenses.length === 0 && queuedItems.filter(i => "loggedBy" in i).length === 0 ? (
-      <div style={{ textAlign: "center", padding: "50px 20px", background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 16 }}>
-        <div style={{ fontSize: 44, opacity: 0.2, marginBottom: 12 }}>💸</div>
-        <div style={{ color: theme.text.muted, fontSize: 13, fontFamily: theme.font.mono }}>No expenses recorded yet</div>
-        <div style={{ color: theme.text.muted, fontSize: 11, fontFamily: theme.font.mono, marginTop: 5, opacity: 0.6 }}>Tap the button above to add one</div>
-      </div>
-    ) : expenses.length === 0 ? (
-      null   /* queued items already showing above, nothing to add */
-    ) : filteredExpenses.length === 0 ? (
-      <div style={{ textAlign: "center", padding: "50px 20px", background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 16 }}>
-        <div style={{ fontSize: 44, opacity: 0.2, marginBottom: 12 }}>🔍</div>
-        <div style={{ color: theme.text.muted, fontSize: 13, fontFamily: theme.font.mono }}>No expenses match your filters</div>
-        <div style={{ color: theme.text.muted, fontSize: 11, fontFamily: theme.font.mono, marginTop: 5, opacity: 0.6 }}>Try clearing your filters</div>
-      </div>
-    ) : (
-      <>
-        <div style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 16, overflow: "hidden" }}>
-          {pagedExpenses.map((exp, i) => {
-            const isShop   = exp.source === "shop";
-            const srcIcon  = exp.source === "shop" ? "🏪" : exp.source === "owner" ? "👤" : exp.source === "loan" ? "🏦" : "✏️";
-            const srcLabel = exp.source === "shop" ? "Shop" : exp.source === "owner" ? "Owner" : exp.source === "loan" ? "Loan" : (exp.source_label || "Other");
-            const dLabel   = new Date((exp as any).expense_date || exp.created_at).toLocaleDateString("en-KE", { day: "numeric", month: "short", year: "numeric" });
-            return (
-              <div key={exp.id} className="exp-row"
-                style={{ display: "flex", alignItems: "flex-start", gap: 12, padding: "14px 16px", borderBottom: i < pagedExpenses.length - 1 ? `1px solid ${theme.border.default}` : "none" }}>
-                <div style={{
-                  width: 36, height: 36, borderRadius: 10,
-                  background: isShop ? "rgba(248,113,113,0.1)" : "rgba(192,132,252,0.1)",
-                  border:     isShop ? "1px solid rgba(248,113,113,0.2)" : "1px solid rgba(192,132,252,0.2)",
-                  display: "flex", alignItems: "center", justifyContent: "center",
-                  fontSize: 16, flexShrink: 0,
-                }}>💸</div>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
-                    <div style={{ fontWeight: 600, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0, flex: 1 }}>
-                      {exp.description}
-                    </div>
-                    <div style={{ fontFamily: theme.font.mono, fontWeight: 700, fontSize: 14, color: isShop ? theme.accent.red : "rgba(248,113,113,0.6)", flexShrink: 0 }}>
-                      {fmt(exp.amount)}
-                    </div>
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", marginTop: 4 }}>
-                    <span style={{
-                      fontSize: 9, fontFamily: theme.font.mono, fontWeight: 700,
-                      padding: "2px 7px", borderRadius: 4,
-                      background: isShop ? "rgba(248,113,113,0.12)" : "rgba(192,132,252,0.12)",
-                      border:     isShop ? "1px solid rgba(248,113,113,0.3)" : "1px solid rgba(192,132,252,0.3)",
-                      color:      isShop ? "#f87171" : "#c084fc",
-                      letterSpacing: "0.04em",
-                    }}>
-                      {srcIcon} {srcLabel.toUpperCase()}
-                    </span>
-                    <span style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted }}>{exp.logged_by_name}</span>
-                    <span style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, opacity: 0.5 }}>·</span>
-                    <span style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted }}>{dLabel}</span>
-                    {exp.updated_at !== exp.created_at && (
-                      <>
-                        <span style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, opacity: 0.5 }}>·</span>
-                        <span style={{ fontSize: 9, fontFamily: theme.font.mono, color: "rgba(255,255,255,0.3)", fontStyle: "italic" }}>edited</span>
-                      </>
-                    )}
-                  </div>
-                </div>
-                <button onClick={() => openEdit(exp)}
-                  style={{
-                    marginTop: 2,
-                    background: "transparent",
-                    border: "1px solid rgba(255,255,255,0.08)",
-                    borderRadius: 6,
-                    padding: "4px 9px",
-                    color: theme.text.muted,
-                    fontFamily: theme.font.mono,
-                    fontSize: 10,
-                    cursor: "pointer",
-                    flexShrink: 0,
-                  }}>
-                  Edit
-                </button>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Pagination */}
-        {totalExpPages > 1 && (
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "0 4px" }}>
-            <button
-              onClick={() => setExpPage(p => Math.max(1, p - 1))}
-              disabled={safeExpPage === 1}
-              style={{
-                padding: "8px 14px", borderRadius: 8,
-                background: "transparent",
-                border: `1px solid ${safeExpPage === 1 ? theme.border.default : "rgba(6,182,212,0.3)"}`,
-                color: safeExpPage === 1 ? theme.text.muted : theme.accent.cyan,
-                fontFamily: theme.font.mono, fontSize: 11, fontWeight: 600,
-                cursor: safeExpPage === 1 ? "not-allowed" : "pointer",
-                opacity: safeExpPage === 1 ? 0.5 : 1,
-              }}>
-              ← Prev
-            </button>
-            <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, textAlign: "center" }}>
-              Page {safeExpPage} of {totalExpPages} · {(safeExpPage - 1) * EXP_PAGE_SIZE + 1}–{Math.min(safeExpPage * EXP_PAGE_SIZE, filteredExpenses.length)} of {filteredExpenses.length}
-            </div>
-            <button
-              onClick={() => setExpPage(p => Math.min(totalExpPages, p + 1))}
-              disabled={safeExpPage === totalExpPages}
-              style={{
-                padding: "8px 14px", borderRadius: 8,
-                background: "transparent",
-                border: `1px solid ${safeExpPage === totalExpPages ? theme.border.default : "rgba(6,182,212,0.3)"}`,
-                color: safeExpPage === totalExpPages ? theme.text.muted : theme.accent.cyan,
-                fontFamily: theme.font.mono, fontSize: 11, fontWeight: 600,
-                cursor: safeExpPage === totalExpPages ? "not-allowed" : "pointer",
-                opacity: safeExpPage === totalExpPages ? 0.5 : 1,
-              }}>
-              Next →
-            </button>
-          </div>
-         )}
-      </>
-    )}
-    </>
-    )}
-  </div>
-)}
+     {activeTab === "expenses" && <ExpensesTab agents={agents} lockout={lockout} isMobile={isMobile} />}
 
 {activeTab === "outsourced" && (
-  <PosOutsourced shop={shop} agents={agents} isMobile={isMobile} isOnline={isOnline}
-    AgentList={AgentList} PinModal={PinModal} />
+  <PosOutsourced shop={shop} agents={agents} isMobile={isMobile} isOnline={isOnline} lockout={lockout} />
 )}
 
             {/* ══ CREDIT TAB ══ */}
@@ -3103,7 +1164,7 @@ ${theme.kiCss}
               creditPayments={creditPayments}
               range={creditChartsRange}
               setRange={setCreditChartsRange}
-              groupByCustomer={groupByCustomer}
+              groupByCustomer={(sales) => groupByCustomer(sales, creditReturns)}
               theme={theme}
               fmt={fmt}
             />
@@ -3308,7 +1369,7 @@ ${theme.kiCss}
                             );
                           })()}
                           {(() => {
-                          const shopOwes = getGroupShopOwes(group);
+                          const shopOwes = getGroupShopOwes(group, creditReturns);
                           if (shopOwes <= 0) return null;
                           return (
                             <div style={{
@@ -3386,7 +1447,7 @@ ${theme.kiCss}
 
                       <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2, flexShrink: 0, marginLeft: 12 }}>
                     {(() => {
-                      const shopOwes = getGroupShopOwes(group);
+                      const shopOwes = getGroupShopOwes(group, creditReturns);
                       if (shopOwes > 0) {
                         return (
                           <>
@@ -3871,7 +1932,7 @@ ${theme.kiCss}
                         </span>
                       </div>
                       {(() => {
-                        const shopOwes = getGroupShopOwes(group);
+                        const shopOwes = getGroupShopOwes(group, creditReturns);
                         if (shopOwes <= 0) return null;
                         return (
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -3970,7 +2031,7 @@ ${theme.kiCss}
               <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.secondary, lineHeight: 1.6, whiteSpace: "pre-line" }}>
                 {(() => {
                   const openSales = sendStmtGroup.sales.filter(cs => cs.status === "pending" || cs.status === "partial");
-                  const allItems = openSales.flatMap(cs => getOutstandingItems(cs));
+                  const allItems = openSales.flatMap(cs => getOutstandingItems(cs, creditReturns, productAttrs));
                   const total = allItems.reduce((s, item) => s + item.total, 0);
                   const paid = openSales.reduce((s, cs) => s + cs.amount_paid, 0);
                   const balance = total - paid;
@@ -4033,383 +2094,7 @@ ${theme.kiCss}
         </div>
       )}
 
-      {/* ══ LOG EXPENSE MODAL ══ */}
-      {logOpen && (
-        <div style={{ position: "fixed", inset: 0, background: theme.bg.overlay, zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center", padding: "0 16px" }}
-          onClick={e => { if (e.target === e.currentTarget) resetLogModal(); }}>
-          <div style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 20, padding: "24px 20px 28px", width: "100%", maxWidth: 460, display: "flex", flexDirection: "column", gap: 16, animation: "slideUp 0.22s ease", maxHeight: "90vh", overflowY: "auto" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <div>
-                <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 17 }}>Log Expense</div>
-                <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 2 }}>PIN required to record</div>
-              </div>
-              <button onClick={resetLogModal} style={{ background: "transparent", border: "none", color: theme.text.muted, fontSize: 20, cursor: "pointer", padding: "4px 8px" }}>✕</button>
-            </div>
-
-
-{/* ── Paid from ── */}
-<div>
-  <label style={{
-    color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono,
-    textTransform: "uppercase", letterSpacing: "0.07em",
-    display: "block", marginBottom: 6,
-  }}>
-    Paid from
-  </label>
-  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-    {EXPENSE_SOURCES.map(s => {
-      const active = expSource === s.value;
-      return (
-        <button key={s.value} type="button"
-          onClick={() => { setExpSource(s.value); setExpError(""); }}
-          style={{
-            padding: "9px 10px",
-            border: `1px solid ${active ? "rgba(6,182,212,0.6)" : theme.border.default}`,
-            borderRadius: 9,
-            background: active ? "rgba(6,182,212,0.1)" : "transparent",
-            color: active ? theme.accent.cyan : theme.text.muted,
-            fontFamily: theme.font.mono, fontSize: 11, fontWeight: 700,
-            cursor: "pointer", textAlign: "left",
-            display: "flex", alignItems: "center", gap: 6,
-          }}>
-          <span>{s.icon}</span>{s.label}
-        </button>
-      );
-    })}
-  </div>
-  {expSource === "other" && (
-    <input className="ki" value={expSourceLabel}
-      onChange={e => { setExpSourceLabel(sanitizeText(e.target.value, 60)); setExpError(""); }}
-      placeholder="e.g. Mama Wanjiku SACCO, supplier credit…"
-      maxLength={60} style={{ marginTop: 8 }} />
-  )}
-</div>
-
-{/* ── Balance strips (shop) or external banner ── */}
-{(() => {
-  if (expSource !== "shop") {
-    return (
-      <div style={{
-        background: "rgba(6,182,212,0.06)",
-        border: "1px solid rgba(6,182,212,0.25)",
-        borderRadius: 10, padding: "10px 13px",
-        fontSize: 11, fontFamily: theme.font.mono,
-        color: theme.accent.cyan, lineHeight: 1.6,
-      }}>
-        ℹ️ <strong>Funded externally.</strong> This will be recorded but{" "}
-        <strong>not</strong> deducted from shop cash or M-Pesa.
-        {expSource === "other" && expSourceLabel && (
-          <> Source: <strong>{expSourceLabel}</strong>.</>
-        )}
-      </div>
-    );
-  }
-
-  const isLoading  = shopCashTotal === null || shopMpesaTotal === null;
-  const enteredC   = Math.round(Number(expCashAmount)  || 0);
-  const enteredM   = Math.round(Number(expMpesaAmount) || 0);
-  const cashAvail  = shopCashTotal  !== null ? Math.max(0, shopCashTotal)  : null;
-  const mpesaAvail = shopMpesaTotal !== null ? Math.max(0, shopMpesaTotal) : null;
-
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-      {[
-        { icon: "💵", label: "Cash available",   avail: cashAvail,  entered: enteredC },
-        { icon: "📱", label: "M-Pesa available", avail: mpesaAvail, entered: enteredM },
-      ].map(r => {
-        const over = r.avail !== null && r.entered > 0 && r.entered > r.avail;
-        return (
-          <div key={r.label} style={{
-            display: "flex", alignItems: "center", justifyContent: "space-between",
-            padding: "9px 13px",
-            background: over ? "rgba(248,113,113,0.07)" : "rgba(255,255,255,0.03)",
-            border: `1px solid ${over ? "rgba(248,113,113,0.3)" : theme.border.default}`,
-            borderRadius: 10,
-          }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-              <span style={{ fontSize: 14 }}>{over ? "⚠️" : r.icon}</span>
-              <span style={{
-                fontSize: 10, fontFamily: theme.font.mono,
-                color: over ? "#f87171" : theme.text.muted,
-                textTransform: "uppercase", letterSpacing: "0.06em",
-              }}>{r.label}</span>
-            </div>
-            {isLoading
-              ? <span style={{ width: 12, height: 12, border: "2px solid rgba(255,255,255,0.15)", borderTopColor: theme.accent.cyan, borderRadius: "50%", display: "inline-block", animation: "spin 0.8s linear infinite" }} />
-              : <span style={{
-                  fontFamily: theme.font.display, fontWeight: 800, fontSize: 15,
-                  color: over ? "#f87171" : (r.avail ?? 0) === 0 ? theme.text.muted : "#34d399",
-                }}>{fmt(r.avail ?? 0)}</span>
-            }
-          </div>
-        );
-      })}
-    </div>
-  );
-})()}
-
-{/* ── Balance period presets ── */}
-<div>
-  <label style={{
-    color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono,
-    textTransform: "uppercase", letterSpacing: "0.07em",
-    display: "block", marginBottom: 6,
-  }}>
-    Balance period
-  </label>
-  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-    {([
-      { key: "today", label: "Today" },
-      { key: "week",  label: "Week"  },
-      { key: "month", label: "Month" },
-      { key: "year",  label: "Year"  },
-    ] as const).map(({ key, label }) => {
-      const active = expDatePreset === key;
-      return (
-        <button
-          key={key}
-          type="button"
-          onClick={() => applyExpDatePreset(key)}
-          style={{
-            padding: "6px 12px",
-            borderRadius: 8,
-            border: `1px solid ${active ? "rgba(6,182,212,0.6)" : theme.border.default}`,
-            background: active ? "rgba(6,182,212,0.1)" : "transparent",
-            color: active ? theme.accent.cyan : theme.text.muted,
-            fontFamily: theme.font.mono,
-            fontSize: 11,
-            fontWeight: active ? 700 : 500,
-            cursor: "pointer",
-          }}>
-          {label}
-        </button>
-      );
-    })}
-  </div>
-  {expDatePreset === "custom" && (
-    <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 6, opacity: 0.75 }}>
-      Custom range — adjust dates below
-    </div>
-  )}
-</div>
-
-
-           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-            <div>
-              <label style={{
-                color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono,
-                textTransform: "uppercase", letterSpacing: "0.07em",
-                display: "block", marginBottom: 6,
-              }}>
-                Start Date
-              </label>
-              <input
-                type="date"
-                className="ki"
-                value={expenseDate}
-                max={todayLocal()}
-                onChange={e => {
-                  setExpenseDate(e.target.value);
-                  // Ensure end date is never before start date
-                  if (expenseEndDate < e.target.value) setExpenseEndDate(e.target.value);
-                  setExpDatePreset("custom");
-                  setExpError("");
-                }}
-                style={{ width: "100%", boxSizing: "border-box" }}
-              />
-            </div>
-            <div>
-              <label style={{
-                color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono,
-                textTransform: "uppercase", letterSpacing: "0.07em",
-                display: "block", marginBottom: 6,
-              }}>
-                End Date
-              </label>
-              <input
-                type="date"
-                className="ki"
-                value={expenseEndDate}
-                min={expenseDate}
-                max={todayLocal()}
-                onChange={e => { setExpenseEndDate(e.target.value); setExpDatePreset("custom"); setExpError(""); }}
-                style={{ width: "100%", boxSizing: "border-box" }}
-              />
-            </div>
-          </div>
-             <div>
-              <label style={{ color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono, textTransform: "uppercase", letterSpacing: "0.07em", display: "block", marginBottom: 6 }}>What was it for?</label>
-              <textarea className="ki" value={expDesc}
-                onChange={e => { setExpDesc(sanitizeText(e.target.value, 200)); setExpError(""); }}
-                placeholder="e.g. Lunch for agents, Transport to warehouse..."
-                rows={2} maxLength={200} style={{ resize: "none", lineHeight: 1.5 }} />
-            </div>
-
-            {/* Expense amounts — dual fields, method auto-detected */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <label style={{ color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono, textTransform: "uppercase", letterSpacing: "0.07em" }}>How was it paid?</label>
-              <div>
-                <label style={{ fontSize: 9, fontFamily: theme.font.mono, color: "#34d399", display: "block", marginBottom: 4, textTransform: "uppercase" }}>💵 Cash</label>
-                <input className="ki" type="text" inputMode="numeric" value={expCashAmount}
-                  onChange={e => { setExpCashAmount(sanitizeAmount(e.target.value)); setExpError(""); }}
-                  placeholder="0" />
-              </div>
-              <div>
-                <label style={{ fontSize: 9, fontFamily: theme.font.mono, color: theme.accent.cyan, display: "block", marginBottom: 4, textTransform: "uppercase" }}>📱 M-Pesa</label>
-                <input className="ki" type="text" inputMode="numeric" value={expMpesaAmount}
-                  onChange={e => { setExpMpesaAmount(sanitizeAmount(e.target.value)); setExpError(""); }}
-                  placeholder="0" />
-              </div>
-              {(() => {
-                const c = Math.round(Number(expCashAmount) || 0);
-                const m = Math.round(Number(expMpesaAmount) || 0);
-                const tot = c + m;
-                if (!tot) return null;
-                return (
-                  <div style={{ display: "flex", justifyContent: "space-between", padding: "8px 12px", background: "rgba(255,255,255,0.03)", border: `1px solid ${theme.border.default}`, borderRadius: 9 }}>
-                    <span style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted }}>
-                      {c > 0 && m > 0 ? "⚡ Split" : c > 0 ? "💵 Cash" : "📱 M-Pesa"}
-                    </span>
-                    <span style={{ fontSize: 13, fontFamily: theme.font.mono, fontWeight: 700, color: theme.accent.gold }}>{fmt(tot)}</span>
-                  </div>
-                );
-              })()}
-            </div>
-
-            {expError && <div style={{ color: theme.accent.red, fontSize: 11, fontFamily: theme.font.mono, background: "rgba(248,113,113,0.08)", border: "1px solid rgba(248,113,113,0.2)", borderRadius: 8, padding: "8px 12px" }}>⚠ {expError}</div>}
-{!expAgent ? (
-  <div>
-    {/* Live validation banner — makes the requirement visible before clicking */}
-    {(() => {
-      const amountOk = Math.round(Number(expCashAmount) || 0) + Math.round(Number(expMpesaAmount) || 0) > 0;
-      const descOk   = !!expDesc.trim();
-      const labelOk  = expSource !== "other" || !!expSourceLabel.trim();
-      if (amountOk && descOk && labelOk) return null;
-      const msg = !amountOk
-        ? "Enter a Cash or M-Pesa amount above."
-        : !descOk
-        ? "Add a description (what was it for?) above."
-        : "Name the source for 'Other' above.";
-      return (
-        <div style={{
-          marginBottom: 12, padding: "8px 12px",
-          background: "rgba(251,191,36,0.08)",
-          border: "1px solid rgba(251,191,36,0.25)",
-          borderRadius: 8, fontSize: 11, fontFamily: theme.font.mono,
-          color: "#fbbf24", lineHeight: 1.5,
-        }}>
-          ⚠ {msg}
-        </div>
-      );
-    })()}
-    <label style={{ color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono, textTransform: "uppercase", letterSpacing: "0.07em", display: "block", marginBottom: 8 }}>
-      Who is logging this?
-    </label>
-    <AgentList onSelect={sa => {
-      const c = Math.round(Number(expCashAmount)  || 0);
-      const m = Math.round(Number(expMpesaAmount) || 0);
-      if (c + m <= 0) { setExpError("Enter a Cash or M-Pesa amount first."); return; }
-      if (!expDesc.trim()) { setExpError("Describe the expense first."); return; }
-      if (expSource === "other" && !expSourceLabel.trim()) { setExpError("Please name the source."); return; }
-      setExpError("");
-      setExpAgent(sa); setExpPin(""); setExpPinError("");
-    }} />
-  </div>
-) : (
-
-  <PinModal
-    agent={expAgent}
-    pin={expPin} setPin={setExpPin}
-    pinError={expPinError} setPinError={setExpPinError}
-    pinShake={expPinShake} setPinShake={setExpPinShake}
-    processing={expProcessing}
-    onVerify={handleLogExpense}
-    onClose={() => { setExpAgent(null); setExpPin(""); setExpPinError(""); }}
-    title="Confirm Expense"
-    subtitle={`${expAgent.agent.name} · ${fmt(
-      Math.round(Number(expCashAmount) || 0) + Math.round(Number(expMpesaAmount) || 0),
-    )}`}
-  />
-)}
-          </div>
-        </div>
-      )}
-
-      {/* ══ EDIT EXPENSE MODAL ══ */}
-      {editTarget && (
-        <div style={{ position: "fixed", inset: 0, background: theme.bg.overlay, zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center", padding: "0 16px" }}
-          onClick={e => { if (e.target === e.currentTarget) resetEditModal(); }}>
-          <div style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 20, padding: "24px 20px 28px", width: "100%", maxWidth: 460, display: "flex", flexDirection: "column", gap: 16, animation: "slideUp 0.22s ease", maxHeight: "90vh", overflowY: "auto" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <div>
-                <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 17 }}>Edit Expense</div>
-                <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.accent.red, marginTop: 2 }}>Only {editTarget.logged_by_name} can edit this</div>
-              </div>
-              <button onClick={resetEditModal} style={{ background: "transparent", border: "none", color: theme.text.muted, fontSize: 20, cursor: "pointer", padding: "4px 8px" }}>✕</button>
-            </div>
-
-            <div>
-              <label style={{ color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono, textTransform: "uppercase", letterSpacing: "0.07em", display: "block", marginBottom: 6 }}>Amount (KSh)</label>
-              <input className="ki" type="text" inputMode="numeric" value={editAmount}
-                onChange={e => { setEditAmount(sanitizeAmount(e.target.value)); setEditError(""); }}
-                placeholder="e.g. 500" />
-            </div>
-
-            <div>
-              <label style={{ color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono, textTransform: "uppercase", letterSpacing: "0.07em", display: "block", marginBottom: 6 }}>What was it for?</label>
-              <textarea className="ki" value={editDesc}
-                onChange={e => { setEditDesc(sanitizeText(e.target.value, 200)); setEditError(""); }}
-                placeholder="e.g. Lunch for agents..." rows={2} maxLength={200} style={{ resize: "none", lineHeight: 1.5 }} />
-            </div>
-
-            {editError && <div style={{ color: theme.accent.red, fontSize: 11, fontFamily: theme.font.mono, background: "rgba(248,113,113,0.08)", border: "1px solid rgba(248,113,113,0.2)", borderRadius: 8, padding: "8px 12px" }}>⚠ {editError}</div>}
-
-            {!editAgent ? (
-              <div>
-                <label style={{ color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono, textTransform: "uppercase", letterSpacing: "0.07em", display: "block", marginBottom: 8 }}>Confirm your identity</label>
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {agents.map(sa => (
-                    <button key={sa.id} onClick={() => {
-                      const a = parseFloat(editAmount);
-                      if (!a || a <= 0) { setEditError("Enter a valid amount first."); return; }
-                      setEditError("");
-                      setEditAgent(sa); setEditPin(""); setEditPinError("");
-                    }}
-                      style={{ padding: "11px 14px", border: `1px solid ${sa.agent.id === editTarget.logged_by ? "rgba(6,182,212,0.3)" : "rgba(255,255,255,0.06)"}`, borderRadius: 11, background: sa.agent.id === editTarget.logged_by ? "rgba(6,182,212,0.06)" : "rgba(255,255,255,0.02)", cursor: sa.agent.id === editTarget.logged_by ? "pointer" : "not-allowed", display: "flex", alignItems: "center", gap: 12, textAlign: "left", opacity: sa.agent.id === editTarget.logged_by ? 1 : 0.35 }}>
-                      <div style={{ width: 36, height: 36, borderRadius: "50%", background: "rgba(6,182,212,0.1)", border: "1px solid rgba(6,182,212,0.2)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700, fontSize: 14, color: theme.accent.cyan, flexShrink: 0 }}>
-                        {sa.agent.avatar || sa.agent.name.charAt(0).toUpperCase()}
-                      </div>
-                      <div style={{ flex: 1 }}>
-                        <div style={{ fontSize: 13, fontWeight: 600, color: theme.text.primary }}>{sa.agent.name}</div>
-                        <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 1 }}>{sa.agent.agent_id}</div>
-                      </div>
-                      {sa.agent.id === editTarget.logged_by && (
-                        <div style={{ fontSize: 9, fontFamily: theme.font.mono, color: theme.accent.cyan, background: "rgba(6,182,212,0.1)", border: "1px solid rgba(6,182,212,0.2)", borderRadius: 6, padding: "2px 7px", flexShrink: 0 }}>Owner</div>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-                <PinModal
-                  agent={editAgent}
-                  pin={editPin} setPin={setEditPin}
-                  pinError={editPinError} setPinError={setEditPinError}
-                  pinShake={editPinShake} setPinShake={setEditPinShake}
-                  processing={editProcessing}
-                  onVerify={handleEditExpense}
-                  onClose={() => { setEditAgent(null); setEditPin(""); setEditPinError(""); }}
-                  title="Confirm Edit"
-                  subtitle={editTarget?.logged_by_name
-                    ? `Editing ${editTarget.logged_by_name}'s expense`
-                    : "Enter PIN to confirm"}
-                />
-              )}
-          </div>
-        </div>
-      )}
-
-  
+     
 
       {/* ══ RECORD PAYMENT MODAL ══ */}
       {(payTarget || payGroupSales) && (() => {
@@ -4493,7 +2178,7 @@ ${theme.kiCss}
             {!payAgent ? (
               <div>
                 <label style={{ color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono, textTransform: "uppercase", letterSpacing: "0.07em", display: "block", marginBottom: 8 }}>Who is collecting?</label>
-                <AgentList onSelect={sa => {
+                <AgentList agents={agents} onSelect={sa => {
                 const c = Math.round(Number(payCashAmount)  || 0);
                 const m = Math.round(Number(payMpesaAmount) || 0);
                 if (c + m <= 0) { setPayError("Enter a Cash or M-Pesa payment amount first."); return; }
@@ -4502,7 +2187,7 @@ ${theme.kiCss}
               }} />
               </div>
             ) : (
-              <PinModal
+              <PinModal lockout={lockout} isMobile={isMobile}
                 agent={payAgent}
                 pin={payPin} setPin={setPayPin}
                 pinError={payPinError} setPinError={setPayPinError}
@@ -4805,10 +2490,10 @@ ${theme.kiCss}
           {!returnAgent ? (
             <div>
               <label style={{ color: theme.text.secondary, fontSize: 10, fontFamily: theme.font.mono, textTransform: "uppercase", letterSpacing: "0.07em", display: "block", marginBottom: 6 }}>Confirm your identity</label>
-              <AgentList onSelect={sa => { setReturnAgent(sa); setReturnPin(""); setReturnPinError(""); }} />
+              <AgentList agents={agents} onSelect={sa => { setReturnAgent(sa); setReturnPin(""); setReturnPinError(""); }} />
             </div>
           ) : (
-            <PinModal
+            <PinModal lockout={lockout} isMobile={isMobile}
               agent={returnAgent}
               pin={returnPin} setPin={setReturnPin}
               pinError={returnPinError} setPinError={setReturnPinError}
@@ -5238,10 +2923,10 @@ ${theme.kiCss}
                 textTransform: "uppercase", letterSpacing: "0.07em", marginBottom: 6 }}>
                 Confirm your identity
               </div>
-              <AgentList onSelect={sa => { setReplaceAgent(sa); setReplacePin(""); setReplacePinError(""); }} />
+              <AgentList agents={agents} onSelect={sa => { setReplaceAgent(sa); setReplacePin(""); setReplacePinError(""); }} />
             </div>
           ) : (
-            <PinModal
+            <PinModal lockout={lockout} isMobile={isMobile}
               agent={replaceAgent}
               pin={replacePin} setPin={setReplacePin}
               pinError={replacePinError} setPinError={setReplacePinError}

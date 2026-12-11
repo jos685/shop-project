@@ -6,8 +6,9 @@ import { useLocation } from "react-router-dom";
 import { useShopAuth } from "../context/ShopAuthContext";
 import { useTheme } from "../context/ThemeContext";
 import { useNetwork } from "../context/NetworkContext";
-import { supabase, productImageUrl } from "../lib/supabase";
-
+import { supabase } from "../lib/supabase";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { stockQueryOptions, staticQueryOptions } from "../lib/posQueries";
 import {
   BarChart2, ClipboardList, History, PlusCircle, PackagePlus,
   Send, RotateCcw, Pencil,  Store, ShoppingCart,
@@ -199,7 +200,7 @@ function CustomSelect({
 function InvoiceProductPicker({
   products, addedIds, onAdd, theme, isDark,
 }: {
-  products: { id: string; name: string; price: number; sku?: string; remaining?: number; unit?: string }[];
+  products: { id: string; name: string; price: number; sku?: string; remaining?: number; unit?: string; attributes?: { Size?: string; Color?: string } | null }[];
   addedIds: Set<string>;
   onAdd: (ids: string[]) => void;
   theme: any;
@@ -294,7 +295,14 @@ function InvoiceProductPicker({
                     }}>
                       {isChecked && <span style={{ color: "#000", fontSize: 12, fontWeight: 800, lineHeight: 1 }}>✓</span>}
                     </span>
-                    <span style={{ flex: 1, fontSize: 13, color: theme.text.primary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</span>
+                    <span style={{ flex: 1, fontSize: 13, color: theme.text.primary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {p.name}
+                      {p.attributes && (
+                        <span style={{ color: theme.accent.cyan, fontWeight: 600, marginLeft: 4 }}>
+                          · {[p.attributes.Size, p.attributes.Color].filter(Boolean).join(" / ")}
+                        </span>
+                      )}
+                    </span>
                     <span style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, flexShrink: 0 }}>
                       {alreadyAdded ? "Added" : `KSh ${p.price.toLocaleString()}`}
                     </span>
@@ -338,7 +346,7 @@ export default function PosShopInfo() {
   const isMobile = width < 640;
   const isWide   = width >= 1024; 
 
-    const [expiryTracking, setExpiryTracking] = useState(false);
+
 
   // ── Per-product tab: breakdown (transactions) | log (activity) ──
     const [activeTab,   setActiveTab]   = useState<Record<string, "tx" | "log">>({});
@@ -368,10 +376,7 @@ useEffect(() => {
     document.body.style.overflow = prevOverflow;
   };
 }, [lightbox]);
-  const [stock,           setStock]           = useState<StockItem[]>([]);
-  const [agents,          setAgents]          = useState<ShopAgent[]>([]);
-  const [loading,         setLoading]         = useState(true);
-  const [isOfflineData,   setIsOfflineData]   = useState(false);
+
   const [tab,             setTab]             = useState<ActiveTab>("stock");
 
     const [isPinSet, setIsPinSet] = useState(false);
@@ -392,96 +397,6 @@ useEffect(() => {
   const [stockSearch, setStockSearch] = useState("");
   const [stockPage, setStockPage] = useState(1);
   const STOCK_PAGE_SIZE = 20;
-
-  const [stockTotal,    setStockTotal]    = useState(0);
-  const [serverPaging,  setServerPaging]  = useState(false);  // true → use DB paging; false → use loaded array
-
-    const fetchStockPage = useCallback(async (page: number, search: string) => {
-    if (!shop) return;
-    
-    // Only show the big spinner if we don't have any stock loaded yet
-    if (stock.length === 0) setLoading(true);
-    setServerPaging(true);
-
-    try {
-      const offset = (page - 1) * STOCK_PAGE_SIZE;
-
-      let query = supabase
-        .rpc("get_shop_stock", { p_shop_id: shop.id })
-        .order("product_name", { ascending: true })
-        .range(offset, offset + STOCK_PAGE_SIZE - 1);
-
-      if (search.trim()) {
-        query = query.or(
-          `product_name.ilike.%${search.trim()}%,product_sku.ilike.%${search.trim()}%`
-        );
-      }
-
-      const { data, error, count } = await query;
-
-      if (error) {
-        console.error("fetchStockPage error:", error);
-        return;
-      }
-
-      // 👈 Manually fetch attributes for the products returned by the RPC
-      const productIds = (data || []).map((a: any) => a.product_id).filter(Boolean);
-      let prodsMap: Record<string, any> = {};
-      if (productIds.length > 0) {
-        const { data: prodsData } = await supabase
-          .from("products")
-          .select("id, attributes, image_url, batch_label, expiry_date")
-          .in("id", productIds);
-        for (const p of prodsData || []) prodsMap[p.id] = p;
-      }
-
-      const items: StockItem[] = (data || [])
-        .filter((a: any) => !!a.product_id)
-        .map((a: any) => ({
-          id: a.id,
-          allocated: a.allocated,
-          remaining: Math.max(0, a.remaining ?? 0),
-          product: {
-            id:          a.product_id,
-            name:        a.product_name ?? "—",
-            attributes:  prodsMap[a.product_id]?.attributes || a.attributes || null,
-            sku:         a.product_sku ?? "",
-            price:       Number(a.product_price ?? 0),
-            unit:        a.product_unit ?? "",
-            image_url:   (prodsMap[a.product_id]?.image_url || a.image_url) 
-                           ? productImageUrl(prodsMap[a.product_id]?.image_url || a.image_url) 
-                           : null,
-            batch_label: prodsMap[a.product_id]?.batch_label || a.batch_label || null,
-            expiry_date: prodsMap[a.product_id]?.expiry_date || a.expiry_date || null,
-          },
-        }));
-
-      setStock(items);
-      setStockTotal(count ?? items.length);
-    } finally {
-      setLoading(false); // 👈 This will now just silently turn off if it was on
-    }
-  }, [shop, stock.length]); // 👈 added stock.length to deps
-
-// Debounce the search — otherwise every keystroke fires a Supabase query
-// Debounce the search — otherwise every keystroke fires a Supabase query
-useEffect(() => {
-  const t = setTimeout(() => {
-    // Reset to page 1 when search changes
-    if (stockPage !== 1) {
-      setStockPage(1); // This will trigger the other useEffect to fetch
-    } else {
-      fetchStockPage(1, stockSearch);
-    }
-  }, 350);
-  return () => clearTimeout(t);
-}, [stockSearch, fetchStockPage, stockPage]); // 👈 added stockPage
-
-// When the user changes page, fetch that page
-useEffect(() => {
-  if (serverPaging) fetchStockPage(stockPage, stockSearch);
-}, [stockPage, serverPaging, fetchStockPage]);  
-
 
   // ── Invoice state ──
   const [showInvoiceModal, setShowInvoiceModal] = useState(false);
@@ -615,194 +530,27 @@ const addCustomItem = () => {
 
 
   // ── fetch stock + agents ──────────────────────────────────────────────
-  const cacheKey = shop ? `pos_cache_${shop.id}` : null;
+  const qc = useQueryClient();
+const cacheKey = shop ? `pos_cache_${shop.id}` : null;
 
-  // Load from cache first so offline visits show real data immediately
-  useEffect(() => {
-    if (!shop) return;
-    try {
-      // Try the full stock cache first (includes 0-remaining items)
-      const fullRaw = localStorage.getItem(`pos_stock_full_${shop.id}`);
-      if (fullRaw) {
-        const { items } = JSON.parse(fullRaw);
-        if (items?.length) {
-          setStock(items.map((a: any) => ({
-            id: a.id, allocated: a.allocated, remaining: a.remaining ?? 0,
-            product: { id: a.product.id, name: a.product.name, attributes: a.product.attributes || null, sku: a.product.sku, price: a.product.price, unit: a.product.unit },
-          })));
-        }
-      } else if (cacheKey) {
-        // Fallback to PosScan cache (only remaining > 0 items)
-        const raw = localStorage.getItem(cacheKey);
-        if (raw) {
-          const { products } = JSON.parse(raw);
-          if (products?.length) {
-            setStock(products.map((a: any) => ({
-              id: a.id, allocated: a.allocated, remaining: a.remaining,
-              product: { id: a.product.id, name: a.product.name, attributes: a.product.attributes || null, sku: a.product.sku, price: a.product.price, unit: a.product.unit },
-            })));
-          }
-        }
-      }
-      // Agents always come from PosScan cache (flat format)
-      if (cacheKey) {
-        const raw = localStorage.getItem(cacheKey);
-        if (raw) {
-          const { agents: cachedAgents } = JSON.parse(raw);
-          if (cachedAgents?.length) {
-            setAgents(cachedAgents.map((a: any) => ({
-              id: a.id, pin: a.pin, active: a.active,
-              agent: { id: a.agent_id, name: a.name, agent_id: a.agent_code, avatar: a.avatar },
-            })));
-          }
-        }
-      }
-    } catch {}
-  }, [shop, cacheKey]);
+const stockQ  = useQuery(stockQueryOptions(shop?.id, cacheKey));
+const staticQ = useQuery(staticQueryOptions(shop, cacheKey));   // same options PosScan uses
 
-  const fetchInfo = useCallback(async () => {
-    if (!shop) return;
-    // When offline use cached data already loaded above; skip network
-    if (!navigator.onLine) { setIsOfflineData(true); setLoading(false); return; }
-    setLoading(true);
-    try {
-       const [allocRes, shopAgentsRaw, profileRes] = await Promise.all([
-        supabase.from("shop_allocations")
-          .select("id, allocated, remaining, product_id, product_name, product_sku, product_price, product_unit")
-          .eq("shop_id", shop.id),
-        supabase.from("shop_agents")
-          .select("id, pin, active, agent_id, agent_name, agent_code, agent_avatar")
-          .eq("shop_id", shop.id).eq("active", true),
-        supabase.from("profiles").select("enable_expiry_tracking").eq("id", shop.owner_id).single(), 
-      ]);
-      
-      setExpiryTracking(!!(profileRes.data as any)?.enable_expiry_tracking); 
+const stock: StockItem[] = (stockQ.data ?? []) as StockItem[];
+const agents: ShopAgent[] = (staticQ.data?.agents ?? []).map((a: any) => ({
+  id: a.id, pin: a.pin, active: a.active,
+  agent: { id: a.agent_id, name: a.name, agent_id: a.agent_code, avatar: a.avatar },
+}));
+const expiryTracking = !!staticQ.data?.expiryTracking;
+const loading = stockQ.isPending;
+const isOfflineData = !navigator.onLine;
 
-      if (allocRes.error) console.error("shop_allocations error:", allocRes.error.message);
+const fetchInfo = () => {
+  qc.invalidateQueries({ queryKey: ["pos-stock"] });
+  qc.invalidateQueries({ queryKey: ["pos-static"] });
+};
 
-      const productIds = (allocRes.data || []).map((a: any) => a.product_id).filter(Boolean);
-      let productsMap: Record<string, any> = {};
-      if (productIds.length > 0) {
-        const { data: prodsData, error: prodsError } = await supabase
-          .from("products")
-          .select("id, name, sku, price, unit, image_url, batch_label, expiry_date, attributes") 
-          .in("id", productIds);
-        if (prodsError) console.error("products fetch error:", prodsError.message);
-        for (const p of prodsData || []) productsMap[p.id] = p;
-      }
-
-      let hydratedAgents: ShopAgent[] = (shopAgentsRaw.data || []).map((r: any) => ({
-        id: r.id, pin: r.pin, active: r.active,
-        agent: { id: r.agent_id, name: r.agent_name ?? "Agent", agent_id: r.agent_code ?? "", avatar: r.agent_avatar ?? "" },
-      }));
-
-      const needsFallback = hydratedAgents.some(a => a.agent.name === "Agent");
-      if (needsFallback) {
-        const agentIds = hydratedAgents.map(a => a.agent.id).filter(Boolean);
-        if (agentIds.length > 0) {
-          const { data: profilesData } = await supabase
-            .from("profiles").select("id, name, agent_id, avatar")
-            .in("id", agentIds).eq("owner_id", shop.owner_id);
-          if (profilesData && profilesData.length > 0) {
-            const pMap: Record<string, any> = {};
-            for (const p of profilesData) pMap[p.id] = p;
-            hydratedAgents = hydratedAgents.map(a => ({
-              ...a,
-              agent: pMap[a.agent.id]
-                ? { id: pMap[a.agent.id].id, name: pMap[a.agent.id].name, agent_id: pMap[a.agent.id].agent_id, avatar: pMap[a.agent.id].avatar }
-                : a.agent,
-            }));
-          }
-        }
-      }
-
-      const freshStock = (allocRes.data || [])
-        .filter((a: any) => !!a.product_id)
-        .map((a: any) => ({
-          id: a.id,
-          allocated: a.allocated,
-          remaining: Math.max(0, a.remaining ?? 0),
-          product: {
-            id:        a.product_id,
-            name:      productsMap[a.product_id]?.name      || a.product_name  || "—",
-            attributes: productsMap[a.product_id]?.attributes || null,
-            sku:       productsMap[a.product_id]?.sku       || a.product_sku   || "",
-            price:     Number(productsMap[a.product_id]?.price ?? a.product_price ?? 0),
-            unit:      productsMap[a.product_id]?.unit      || a.product_unit  || "",
-            image_url: productImageUrl(productsMap[a.product_id]?.image_url),
-            batch_label: productsMap[a.product_id]?.batch_label || null, // 👈 Add
-            expiry_date: productsMap[a.product_id]?.expiry_date || null,
-          },
-        }));
-
-      setStock(freshStock);
-
-       // Update the PosScan cache as well so both pages stay in sync
-    try {
-      // Update the product cache used by PosScan
-      const productData = freshStock.map(item => ({
-        id: item.id,
-        allocated: item.allocated,
-        remaining: item.remaining,
-        product: {
-          id: item.product.id,
-          name: item.product.name,
-          attributes: item.product.attributes || null, // 👈 ADD THIS
-          sku: item.product.sku,
-          price: item.product.price,
-          unit: item.product.unit,
-          image_url: item.product.image_url,
-        }
-      }));
-      
-      // Also update the main cache used by PosScan
-      const cacheKey = `pos_cache_${shop.id}`;
-      const existingCache = localStorage.getItem(cacheKey);
-      if (existingCache) {
-        const parsed = JSON.parse(existingCache);
-        parsed.products = productData;
-        localStorage.setItem(cacheKey, JSON.stringify(parsed));
-      }
-    } catch (cacheError) {
-      console.error("Failed to update cache:", cacheError);
-    }
-    
-      setAgents(hydratedAgents);
-      setIsOfflineData(false);
-
-      // Persist full stock (all items including 0-remaining) for offline visits
-      try {
-        localStorage.setItem(`pos_stock_full_${shop.id}`, JSON.stringify({ items: freshStock, cachedAt: Date.now() }));
-      } catch {}
-    } catch (err) {
-      console.error("ShopInfo fetchInfo error:", err);
-    } finally {
-      setLoading(false);
-    }
-      }, [shop]);  
-      useEffect(() => {
-        fetchInfo();
-      }, [fetchInfo]);
-
-
-// ── Realtime stock updates from database ──
-
- useEffect(() => {
-  if (!shop) return;
-  const productIds = stock.map(item => item.product.id);
-  if (productIds.length === 0) return;
-  
-  const channel = supabase.channel(`shop-stock-${shop.id}`)
-    .on(
-      'postgres_changes',
-      { event: 'UPDATE', schema: 'public', table: 'products',
-        filter: `id=in.(${productIds.join(',')})` },
-      () => { fetchStockPage(stockPage, stockSearch); }    // ← was fetchInfo()
-    )
-    .subscribe();
-  
-  return () => { supabase.removeChannel(channel); };
-}, [shop, stock.map(item => item.product.id).join(','), fetchStockPage, stockPage, stockSearch]);
+useEffect(() => { setStockPage(1); }, [stockSearch]);
 
 
   const loadProductTx = useCallback(async (productId: string) => {
@@ -1333,16 +1081,17 @@ const handleShareInvoice = async () => {
     setInvoiceSharing(false);
   }
 };
-
-  const filteredStock = stock
+const filteredStock = stock
   .filter(item => {
     const q = stockSearch.trim().toLowerCase();
     if (!q) return true;
     return item.product.name.toLowerCase().includes(q) || item.product.sku.toLowerCase().includes(q);
   })
-    .sort((a, b) => a.product.name.localeCompare(b.product.name));
-   
-    const displayStock = serverPaging ? stock : filteredStock;
+  .sort((a, b) => a.product.name.localeCompare(b.product.name));
+
+const stockTotal   = filteredStock.length;
+const serverPaging = true;   // keeps the existing pagination UI below working
+const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stockPage * STOCK_PAGE_SIZE);
 
   return (
    <div style={{ minHeight: "100vh", background: theme.bg.base, color: theme.text.primary, fontFamily: theme.font.body }}>
@@ -1434,7 +1183,7 @@ const handleShareInvoice = async () => {
       {/* ── Tab bar ── */}
       <div style={{ display: "flex", borderBottom: `1px solid ${theme.border.default}`, padding: "0 16px", overflowX: "auto" }}>
         {([
-          { key: "stock",  label: `📦 Stock (${serverPaging ? stockTotal : stock.length})`  },
+          { key: "stock",  label: `📦 Stock (${stock.length})`  },
           { key: "agents", label: `👤 Agents (${agents.length})` },
           { key: "pin",    label: `🔐 Quick PIN` },
         ] as const).map(t => (
@@ -2391,6 +2140,7 @@ const handleShareInvoice = async () => {
           sku: s.product.sku,
           unit: s.product.unit,
           remaining: s.remaining,
+          attributes: s.product.attributes,
         }))}
         addedIds={new Set(invoiceItems.map(it => it.product_id))}
         theme={theme}
@@ -2401,9 +2151,12 @@ const handleShareInvoice = async () => {
               .filter(id => !prev.some(it => it.product_id === id))
               .map(id => {
                 const s = stock.find(x => x.product.id === id)!;
+                const variantText = s.product.attributes 
+                  ? ` · ${[s.product.attributes.Size, s.product.attributes.Color].filter(Boolean).join(" / ")}`
+                  : "";
                 return {
                   product_id: s.product.id,
-                  name: s.product.name,
+                  name: `${s.product.name}${variantText}`,
                   price: s.product.price,
                   unit: s.product.unit,
                   qty: 1,
