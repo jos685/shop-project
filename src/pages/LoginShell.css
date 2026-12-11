@@ -1,43 +1,50 @@
 .ls-page, .ls-page * { box-sizing: border-box; margin: 0; padding: 0; }
 .ls-page {
-  min-height: 80vh; min-height: 100dvh;
-  display: grid; grid-template-columns: 1fr 1fr;
-  background: var(--bg); color: var(--text);
-  font-family: 'Plus Jakarta Sans', 'Inter', system-ui, sans-serif;
+  min-height: 100vh; min-height: 100dvh;
+  display: flex; align-items: center; justify-content: center; padding: 16px !important;
+  background: var(--page); color: var(--text);
+  font-family: 'Inter', system-ui, sans-serif;
+}
+.ls-card {
+  position: relative; width: 100%; max-width: 900px;
+  display: grid; grid-template-columns: 44% 56%;
+  border-radius: 22px; overflow: hidden; background: var(--bg);
+  box-shadow: 0 24px 80px rgba(0,0,0,0.14), 0 4px 20px rgba(0,0,0,0.08);
 }
 
 /* Artwork */
 .ls-art { position: relative; overflow: hidden; color: var(--art-text); }
 .ls-scene { position: absolute; inset: 0; width: 100%; height: 100%; }
 .ls-scene-compact { display: none; }
-.ls-brand, .ls-tagline, .ls-footnote { position: absolute; left: 48px; right: 24px; }
-.ls-brand { top: 44px; font-size: 30px; font-weight: 800; }
-.ls-tagline { top: 112px; font-size: clamp(20px, 2.2vw, 30px); font-weight: 800; line-height: 1.3; }
-.ls-footnote { bottom: 28px; font-size: 13px; color: #f6dccb; }
+.ls-head { position: absolute; top: 32px; left: 32px; right: 20px; }
+.ls-logo {
+  width: 96px; height: 64px; border-radius: 50%; overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(255,255,255,0.85); margin-bottom: 18px !important;
+}
+.ls-logo img { width: 100%; height: 100%; object-fit: contain; }
+.ls-tagline { font-size: 17px; font-weight: 700; line-height: 1.45; }
+.ls-label-small { margin-top: 10px !important; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.7; }
 
 /* Form side */
-.ls-side { position: relative; display: flex; align-items: center; justify-content: center; padding: 40px 32px; }
-.ls-form { width: 100%; max-width: 390px; }
-
-/* Highlands: artwork fills the screen, form floats in a card */
-.ls-card { display: flex; justify-content: flex-end; align-items: center; position: relative; }
-.ls-card .ls-art { position: absolute; inset: 0; }
-.ls-card .ls-tagline { top: 90px; font-size: 18px; max-width: 360px; }
-.ls-card .ls-side {
-  z-index: 1; width: min(440px, 100%); margin: 24px 6vw 24px 0;
-  background: var(--bg); border-radius: 22px; padding: 36px 34px;
-  box-shadow: 0 20px 60px rgba(0,0,0,0.16);
+.ls-side {
+  display: flex; flex-direction: column; overflow-y: auto;
+  max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px);
+  padding: 28px 44px !important;
 }
+.ls-form { width: 100%; max-width: 400px; margin: auto !important; }
+.ls-theme-holiday .ls-side { border-top: 8px solid #b91c1c; box-shadow: inset 0 5px 0 #15803d; }
 
 /* Form pieces */
-.ls-title { font-size: 28px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.2; margin-bottom: 6px !important; }
-.ls-sub { font-size: 14px; color: var(--muted); margin-bottom: 22px !important; }
-.ls-field { margin-bottom: 14px !important; }
-.ls-label { display: block; font-size: 12px; font-weight: 700; margin-bottom: 6px !important; }
+.ls-title { font-family: 'Plus Jakarta Sans', 'Inter', sans-serif; font-size: 22px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.2; margin-bottom: 2px !important; }
+.ls-sub { font-size: 13px; color: var(--muted); margin-bottom: 16px !important; }
+.ls-icon { display: block; font-size: 24px; line-height: 1.1; }
+.ls-field { margin-bottom: 10px !important; }
+.ls-label { display: block; font-size: 12px; font-weight: 700; margin-bottom: 4px !important; }
 .ls-input, .ls-prefix {
-  width: 100%; height: 44px; background: var(--field); color: var(--text);
+  width: 100%; height: 40px; background: var(--field); color: var(--text);
   border: 1.5px solid var(--border); border-radius: var(--radius);
-  font-family: inherit; font-size: 16px; outline: none;
+  font-family: inherit; font-size: 15px; outline: none;
 }
 .ls-input { padding: 0 16px !important; }
 .ls-input:focus, .ls-prefix:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
@@ -51,7 +58,7 @@
 .ls-pw button { position: absolute; right: 16px; top: 50%; transform: translateY(-50%); background: none; border: 0; color: var(--muted); cursor: pointer; line-height: 0; }
 
 .ls-btn {
-  width: 100%; min-height: 46px; margin-top: 10px !important;
+  width: 100%; min-height: 44px; margin-top: 10px !important;
   display: flex; align-items: center; justify-content: center; gap: 8px;
   border: 1.5px solid transparent; border-radius: var(--radius);
   background: var(--accent); color: var(--accent-text);
@@ -70,10 +77,10 @@
 .ls-dark .ls-note-warn  { color: #fbbf24; }
 .ls-shake { animation: ls-shake 0.35s ease; }
 
-.ls-footer { display: flex; align-items: center; gap: 8px; margin-top: 18px !important; font-size: 12px; color: var(--muted); }
+.ls-footer { display: flex; align-items: center; gap: 8px; margin-top: 16px !important; padding-top: 12px !important; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
 .ls-dot { width: 7px; height: 7px; border-radius: 50%; }
 .ls-theme-btn {
-  position: fixed; z-index: 10; top: calc(14px + env(safe-area-inset-top)); right: 14px;
+  position: absolute; z-index: 10; top: 16px; right: 16px;
   width: 34px; height: 34px; border-radius: 50%; border: 1.5px solid var(--border);
   background: var(--field); cursor: pointer;
 }
@@ -81,16 +88,16 @@
 @keyframes ls-spin { to { transform: rotate(360deg); } }
 @keyframes ls-shake { 0%,100% { transform: translateX(0) } 20%,60% { transform: translateX(-5px) } 40%,80% { transform: translateX(5px) } }
 
-/* Phones: artwork on top, form below */
+/* Phones: same card, artwork on top */
 @media (max-width: 760px) {
-  .ls-page { display: flex; flex-direction: column; justify-content: flex-start; align-items: stretch; }
-  .ls-art, .ls-card .ls-art { position: relative; inset: auto; flex: none; height: clamp(160px, 27vh, 250px); }
+  .ls-page { padding: 10px !important; }
+  .ls-card { grid-template-columns: 1fr; border-radius: 18px; }
+  .ls-art { height: clamp(130px, 22vh, 200px); }
   .ls-scene-wide { display: none; }
   .ls-scene-compact { display: block; }
-  .ls-brand { top: calc(18px + env(safe-area-inset-top)); left: 22px; font-size: 24px; }
-  .ls-tagline, .ls-card .ls-tagline, .ls-footnote { display: none; }
-  .ls-side { flex: 1; align-items: flex-start; padding: 22px 22px calc(22px + env(safe-area-inset-bottom)); }
-  .ls-card .ls-side { width: 100%; margin: -18px 0 0; padding: 24px 22px; border-radius: 22px 22px 0 0; box-shadow: none; }
-  .ls-title { font-size: 24px; }
-  .ls-sub { font-size: 13px; margin-bottom: 16px !important; }
+  .ls-head { top: 14px; left: 16px; }
+  .ls-logo { width: 72px; height: 48px; }
+  .ls-tagline, .ls-label-small { display: none; }
+  .ls-side { max-height: none; padding: 20px 18px !important; }
+  .ls-input { font-size: 16px; }
 }

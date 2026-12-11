@@ -18,8 +18,7 @@ export default function PosLogin() {
   const dk = theme.isDark;
   const security = useLoginSecurity();
   const look = useLoginTheme();
-  const isNight = look.id === "city";
-  const isDarkForm = isNight || dk;
+  const isDarkForm = look.alwaysDark || dk;
 
     const [installPrompt, setInstallPrompt] = useState<any>(null);
   const [isInstalled,   setIsInstalled]   = useState(() =>
@@ -122,7 +121,7 @@ export default function PosLogin() {
     <div className={isDarkForm ? "ls-dark" : undefined}>
       <LoginShell look={look} isDark={isDarkForm}>
         {/* The night theme is always dark, so no toggle there */}
-        {!isNight && (
+        {!look.alwaysDark && (
           <button
             type="button"
             className="ls-theme-btn"
@@ -134,6 +133,7 @@ export default function PosLogin() {
           </button>
         )}
 
+        <span className="ls-icon">{look.icon}</span>
         <h1 className="ls-title">{look.title}</h1>
         <p className="ls-sub">{look.sub}</p>
 
@@ -258,7 +258,12 @@ export default function PosLogin() {
         {!isInstalled && (
           <>
             <button type="button" className="ls-btn ls-btn-ghost" onClick={handleInstall}>
-              Install app
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              Install
             </button>
             {showIosHint && (
               <div className="ls-note ls-note-info">

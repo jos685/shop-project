@@ -13,26 +13,30 @@ interface Props {
 export default function LoginShell({ look, isDark, children }: Props) {
   const p = isDark ? look.dark : look.light;
   const vars = {
-    "--bg": p.bg, "--text": p.text, "--muted": p.muted, "--field": p.field,
+    "--page": p.page, "--bg": p.bg, "--text": p.text, "--muted": p.muted, "--field": p.field,
     "--border": p.border, "--badge": p.badge, "--accent": p.accent,
     "--accent-text": p.accentText, "--art-text": look.artText,
     "--radius": `${look.radius}px`,
   } as CSSProperties;
 
   return (
-    <div className={`ls-page ls-${look.layout}`} style={vars}>
-      <div className="ls-art">
-        <LoginScene id={look.id} />
-        <div className="ls-brand">QashUp</div>
-        <div className="ls-tagline">
-          {look.tagline[0]}
-          {look.tagline[1] && <><br />{look.tagline[1]}</>}
+    <div className={`ls-page ls-theme-${look.id}`} style={vars}>
+      <div className="ls-card">
+        <div className="ls-art">
+          <LoginScene id={look.id} />
+          <div className="ls-head">
+            <div className="ls-logo"><img src="/Qash.png" alt="Qash" /></div>
+            <div className="ls-tagline">
+              {look.tagline[0]}
+              {look.tagline[1] && <><br />{look.tagline[1]}</>}
+            </div>
+            <div className="ls-label-small">QashUp · POS Terminal</div>
+          </div>
         </div>
-        {look.footnote && <div className="ls-footnote">{look.footnote}</div>}
+        <main className="ls-side">
+          <div className="ls-form">{children}</div>
+        </main>
       </div>
-      <main className="ls-side">
-        <div className="ls-form">{children}</div>
-      </main>
     </div>
   );
 }
