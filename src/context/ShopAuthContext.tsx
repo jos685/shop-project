@@ -4,6 +4,8 @@ import type { ShopSession } from "../lib/supabase";
 import type { ReactNode } from "react";
 import { cachePosOfflineAuth, verifyPosOfflineCredentialsDetailed } from "../lib/offlineAuth";
 import { verifyPosPin } from "../lib/posPinAuth";
+import { useIdleTimeout, touchActivity, isIdleExpired } from "../hooks/useIdleTimeout";
+
 
 interface ShopAuthContextType {
   shop: ShopSession | null;
@@ -66,6 +68,7 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
 
   const shopSession = { ...result.shop, authProvisioned: true };
   localStorage.setItem(SESSION_KEY, JSON.stringify(shopSession));
+  touchActivity();
   setShop(shopSession);
   setHasAuthSession(true);
   setIsOfflineMode(false);
@@ -208,24 +211,24 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
     }).catch(() => {});
   }, []);
 
-   const logout = useCallback(() => {
-    setShop(current => {
-      if (current) clearLastSeen(current.id);
-      return null;
-    });
-    localStorage.removeItem(SESSION_KEY);
-    setIsOfflineMode(false);
+   const lockSession = useCallback(() => {
+  setShop(current => {
+    if (current) clearLastSeen(current.id);
+    return null;
+  });
+  localStorage.removeItem(SESSION_KEY);
+  setIsOfflineMode(false);
+}, [clearLastSeen]);
 
-    // Use local scope so the refresh_token survives for the PIN to use later
-    supabase.auth.signOut({ scope: 'local' }).catch(() => {});
-    
-    // Clear Supabase auth keys but DO NOT clear the POS PIN
-    Object.keys(localStorage).forEach((key) => {
-      if (key.startsWith("sb-") && key.endsWith("-auth-token")) {
-        localStorage.removeItem(key);
-      }
-    });
-  }, [clearLastSeen]);
+const logout = useCallback(() => {
+  lockSession();
+  supabase.auth.signOut({ scope: "local" }).catch(() => {});
+  Object.keys(localStorage).forEach(key => {
+    if (key.startsWith("sb-") && key.endsWith("-auth-token")) localStorage.removeItem(key);
+  });
+}, [lockSession]);
+
+useIdleTimeout(!!shop, lockSession);
 
   // Reset the inactivity clock on any user interaction
   // useEffect(() => {
@@ -272,8 +275,8 @@ useEffect(() => {
       if (stored) {
         const session = JSON.parse(stored);
         // Discard old sessions that are missing owner_id — forces a fresh login
-        if (session?.owner_id) { setShop(session); pingLastSeen(session.id); }
-        else localStorage.removeItem(SESSION_KEY);
+        if (session?.owner_id && !isIdleExpired()) { setShop(session); pingLastSeen(session.id); }
+         else localStorage.removeItem(SESSION_KEY);
       }
     } catch (err) {
       console.warn("Failed to restore session from localStorage:", err);
@@ -293,6 +296,7 @@ useEffect(() => {
       );
       if (!result.ok) return result.reason === "wrong_password" ? "offline_wrong_password" : "offline_no_cache";
       localStorage.setItem(SESSION_KEY, JSON.stringify(result.session));
+      touchActivity();
       setShop(result.session);
       setIsOfflineMode(true);
       return null;
@@ -393,6 +397,7 @@ const authErr = await ensureShopAuth();
       const fullSession = { ...session, authProvisioned: !authErr };
       localStorage.setItem(SESSION_KEY, JSON.stringify(fullSession));
       await cachePosOfflineAuth(businessCode.trim(), shopCode.trim(), password.trim(), fullSession);
+      touchActivity();
       setShop(fullSession);
       setIsOfflineMode(false);
       pingLastSeen(session.id);
