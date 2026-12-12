@@ -1,0 +1,88 @@
+.pp-page, .pp-page * { box-sizing: border-box; margin: 0; padding: 0; }
+.pp-page {
+  --box: clamp(44px, 8.2vh, 60px);
+  --key: clamp(44px, 7.4vh, 58px);
+  min-height: 100vh; min-height: 100dvh; width: 100%;
+  display: flex; flex-direction: column; align-items: center;
+  background: var(--page); color: var(--text);
+  font-family: 'Inter', system-ui, sans-serif;
+  position: relative; overflow-x: hidden;
+}
+
+/* QashUp logo watermark, centred behind the keypad as before */
+.pp-watermark {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: 100%; max-width: 350px; pointer-events: none; z-index: 0;
+  opacity: 0.15;
+}
+.ls-dark .pp-watermark { opacity: 0.25; }
+
+/* Themed artwork across the top, fading into the page */
+.pp-art {
+  --art-h: clamp(110px, 24vh, 230px);
+  position: relative; flex: none; width: 100%; height: var(--art-h);
+  max-width: calc(var(--art-h) * 1.85); color: var(--art-text);
+  -webkit-mask-image: linear-gradient(#000 55%, transparent), linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent);
+  -webkit-mask-composite: source-in;
+          mask-image: linear-gradient(#000 55%, transparent), linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent);
+          mask-composite: intersect;
+}
+.pp-art .ls-scene-wide { display: none !important; }
+.pp-art .ls-scene-compact { display: block !important; }
+
+.pp-body {
+  position: relative; z-index: 1; flex: 1; width: 100%; max-width: 340px;
+  margin-top: -34px !important; padding: 0 20px calc(18px + env(safe-area-inset-bottom)) !important;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+}
+
+.pp-avatar {
+  width: 52px; height: 52px; border-radius: 50%; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--badge); color: var(--accent);
+  border: 1.5px solid var(--accent); font-size: 18px; font-weight: 800;
+  margin-bottom: 8px !important;
+}
+.pp-eyebrow { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 2px !important; text-align: center; }
+.pp-title { font-family: 'Plus Jakarta Sans', 'Inter', sans-serif; font-size: 22px; font-weight: 800; letter-spacing: -0.02em; text-align: center; }
+.pp-shop { font-size: 15px; font-weight: 600; color: var(--accent); margin-top: 2px !important; text-align: center; }
+.pp-msg { min-height: 20px; margin: 8px 0 6px !important; color: #ef4444; font-size: 13px; font-weight: 600; text-align: center; }
+.ls-dark .pp-msg { color: #f87171; }
+
+.pp-dots-wrap { height: calc(var(--box) + 6px); display: flex; align-items: center; justify-content: center; margin-bottom: clamp(10px, 2.4vh, 22px) !important; }
+.pp-dots { display: flex; gap: 12px; }
+.pp-dot {
+  width: var(--box); height: var(--box); border-radius: var(--radius);
+  display: flex; align-items: center; justify-content: center;
+  background: var(--field); border: 2px solid var(--border);
+  font-size: 26px; line-height: 1; transition: border-color .15s;
+}
+.pp-dot-active { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent); }
+.pp-shaking { animation: pp-shake .42s ease; }
+
+.pp-loading { display: flex; flex-direction: column; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); font-weight: 500; }
+.pp-spinner { width: 30px; height: 30px; border-radius: 50%; border: 3px solid color-mix(in srgb, var(--accent) 25%, transparent); border-top-color: var(--accent); animation: pp-spin .8s linear infinite; }
+
+.pp-link { background: none; border: 0; cursor: pointer; font: inherit; font-size: 14px; color: var(--muted); margin-bottom: clamp(8px, 2.2vh, 22px) !important; padding: 6px 4px !important; }
+.pp-link span { color: var(--accent); font-weight: 600; text-decoration: underline; }
+.pp-link:disabled { opacity: .5; cursor: not-allowed; }
+
+.pp-pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: clamp(2px, 1vh, 10px) 20px; width: 100%; max-width: 280px; }
+.pp-pad-off { opacity: .3; pointer-events: none; }
+.pp-key {
+  height: var(--key); border: 0; border-radius: 14px; background: none; color: var(--text);
+  font: inherit; font-size: clamp(22px, 3.8vh, 28px); font-weight: 500; cursor: pointer;
+  -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+}
+.pp-key:not(:disabled):hover, .pp-key:not(:disabled):active { background: var(--badge); }
+
+@keyframes pp-spin { to { transform: rotate(360deg); } }
+@keyframes pp-shake { 0%,100% { transform: translateX(0) } 20%,60% { transform: translateX(-6px) } 40%,80% { transform: translateX(6px) } }
+
+@media (max-height: 600px) {
+  .pp-eyebrow { display: none; }
+  .pp-art { --art-h: 92px; }
+  .pp-body { margin-top: -26px !important; }
+  .pp-avatar { width: 44px; height: 44px; font-size: 15px; }
+  .pp-msg { min-height: 16px; margin: 4px 0 !important; }
+}

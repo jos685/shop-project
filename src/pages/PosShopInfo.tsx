@@ -460,7 +460,7 @@ useEffect(() => {
 // ── Generate a fresh invoice number ─────────────────────
 const makeInvoiceNumber = () => {
   const n = new Date();
-  return `INV-${n.getFullYear()}${String(n.getMonth()+1).padStart(2,"0")}${String(n.getDate()).padStart(2,"0")}`
+  return `QTN-${n.getFullYear()}${String(n.getMonth()+1).padStart(2,"0")}${String(n.getDate()).padStart(2,"0")}`
        + `-${String(n.getHours()).padStart(2,"0")}${String(n.getMinutes()).padStart(2,"0")}${String(n.getSeconds()).padStart(2,"0")}`;
 };
 
@@ -1157,7 +1157,7 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
         whiteSpace: "nowrap",
       }}
     >
-      🧾 Invoice
+      🧾 Quotation
     </button>
 
     <button
@@ -1992,7 +1992,7 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
       <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, marginBottom: 14 }}>
         <div>
           <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 20 }}>
-            Customer Invoice
+            Customer Quotation
           </div>
           <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 3 }}>
             {shop?.name} · {shop?.shop_code}
@@ -2015,8 +2015,8 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
       {/* Tab switcher */}
 <div style={{ display: "flex", gap: 6, marginBottom: 14 }}>
   {([
-    ["create",  "New Invoice", "🧾"],
-    ["history", "My Invoices", "📚"],
+    ["create",  "New Quotation", "🧾"],
+    ["history", "My Quotations", "📚"],
   ] as const).map(([key, label, icon]) => (
     <button
       key={key}

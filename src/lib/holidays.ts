@@ -3,14 +3,14 @@
 export interface Holiday { title: string; name: string }
 
 const FIXED: Record<string, Holiday> = {
-  "01-01": { title: "Heri ya Mwaka Mpya!", name: "Happy New Year" },
-  "05-01": { title: "Heri ya Leba Dei!", name: "Happy Labour Day" },
-  "06-01": { title: "Heri ya Madaraka!", name: "Happy Madaraka Day" },
-  "10-10": { title: "Heri ya Mazingira!", name: "Happy Mazingira Day" },
-  "10-20": { title: "Heri ya Mashujaa!", name: "Happy Mashujaa Day" },
-  "12-12": { title: "Heri ya Jamhuri!", name: "Happy Jamhuri Day" },
-  "12-25": { title: "Heri ya Krismasi!", name: "Merry Christmas" },
-  "12-26": { title: "Heri ya Boxing Day!", name: "Happy Boxing Day" },
+  "01-01": { name: "Happy New Year", title: "Happy New Year" },
+  "05-01": { name: "Happy Labour Day", title: "Happy Labour Day" },
+  "06-01": { name: "Happy Madaraka Day", title: "Happy Madaraka Day" },
+  "10-10": { name: "Happy Mazingira Day", title: "Happy Mazingira Day" },
+  "10-20": { name: "Happy Mashujaa Day", title: "Happy Mashujaa Day" },
+  "12-12": { name: "Happy Jamhuri Day", title: "Happy Jamhuri Day" },
+  "12-25": { name: "Merry Christmas", title: "Merry Christmas" },
+  "12-26": { name: "Happy Boxing Day", title: "Happy Boxing Day" },
 };
 
 /*
@@ -18,8 +18,8 @@ const FIXED: Record<string, Holiday> = {
  * so it cannot be calculated. Also add any one-off holiday declared by government.
  */
 const ANNOUNCED: Record<string, Holiday> = {
-  "2027-03-09": { title: "Eid Mubarak!", name: "Happy Idd-ul-Fitr" },  // expected date
-  "2027-05-16": { title: "Eid Mubarak!", name: "Happy Idd-ul-Adha" },  // expected date
+  "2027-03-09": { name: "Happy Idd-ul-Fitr", title: "Eid Mubarak!" },  // expected date
+  "2027-05-16": { name: "Happy Idd-ul-Adha", title: "Eid Mubarak!" },  // expected date
 };
 
 const pad = (n: number) => String(n).padStart(2, "0");

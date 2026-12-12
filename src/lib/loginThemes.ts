@@ -43,7 +43,7 @@ const morning = {
 export const LOGIN_THEMES: Record<SceneId, LoginTheme> = {
   duka:     { ...morning, id: "duka",     tagline: ["Open early.", "Sell all day."] },
   balloons: { ...morning, id: "balloons", tagline: ["A new day.", "Rise with your sales."] },
-  market:   { ...morning, id: "market",   tagline: [".", "Let's sell."] },
+  market:   { ...morning, id: "market",   tagline: ["Soko iko wazi.", "Let's sell."] },
   coast: {
     id: "coast", icon: "🌤️", title: "Karibu tena!", sub: "Good afternoon. Sign in to get started.",
     tagline: ["Biashara poa,", "mauzo sawa."], artText: "#0c2a2f", radius: 999,

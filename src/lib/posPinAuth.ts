@@ -1,5 +1,6 @@
 // src/lib/posPinAuth.ts
 import { supabase } from "./supabase";
+import { FunctionRegion } from "@supabase/supabase-js";
 import type { ShopSession } from "./supabase";
 
 const STORAGE_KEY = "qashup_pos_device_pin";
@@ -27,7 +28,23 @@ export function getPosPinData(): PosPinDevice | null {
   }
 }
 
-const callPinAuth = (body: Record<string, string>) => supabase.functions.invoke("pin-auth", { body });
+// Run the function next to your database, not next to the user. Set this to your
+// Supabase project's region (Dashboard > Project Settings > Infrastructure), e.g.
+// FunctionRegion.EuCentral1, FunctionRegion.EuWest2, FunctionRegion.UsEast1.
+// Leave as Any to keep the old behaviour.
+const PIN_REGION: FunctionRegion = FunctionRegion.Any;
+
+const callPinAuth = (body: Record<string, string>) =>
+  supabase.functions.invoke("pin-auth", { body, region: PIN_REGION });
+
+let lastWarm = 0;
+
+/** Wakes the pin-auth edge function so the first PIN check isn't a cold start. */
+export function warmPosPin() {
+  if (!navigator.onLine || Date.now() - lastWarm < 60_000) return;
+  lastWarm = Date.now();
+  callPinAuth({ action: "warmup" }).catch(() => {});
+}
 
 export async function setupPosPin(shop: ShopSession, pin: string) {
   const { data: { session } } = await supabase.auth.getSession();

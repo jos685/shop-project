@@ -9,15 +9,20 @@ interface Props {
   children: ReactNode;
 }
 
-/** Themed frame. Any login page can wrap its form in this. */
-export default function LoginShell({ look, isDark, children }: Props) {
+/** CSS variables for a theme, shared by the login and PIN screens. */
+export function themeVars(look: LoginTheme, isDark: boolean): CSSProperties {
   const p = isDark ? look.dark : look.light;
-  const vars = {
+  return {
     "--page": p.page, "--bg": p.bg, "--text": p.text, "--muted": p.muted, "--field": p.field,
     "--border": p.border, "--badge": p.badge, "--accent": p.accent,
     "--accent-text": p.accentText, "--art-text": look.artText,
     "--radius": `${look.radius}px`,
   } as CSSProperties;
+}
+
+/** Themed frame. Any login page can wrap its form in this. */
+export default function LoginShell({ look, isDark, children }: Props) {
+  const vars = themeVars(look, isDark);
 
   return (
     <div className={`ls-page ls-theme-${look.id}`} style={vars}>

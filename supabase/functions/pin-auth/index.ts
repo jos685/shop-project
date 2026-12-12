@@ -1,4 +1,7 @@
 // supabase/functions/pin-auth/index.ts
+// Same behaviour as before, but with fewer sequential round trips on login:
+//   before: claim -> getUserById -> profiles -> shops -> generateLink -> verifyOtp -> update  (7 in a row)
+//   now:    claim -> [getUserById + profiles + shops] -> generateLink -> verifyOtp            (4 in a row)
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const url = Deno.env.get("SUPABASE_URL")!;
@@ -26,20 +29,33 @@ const hex = (buf: ArrayBuffer) =>
 const sha256 = async (text: string) =>
   hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
 
+// Imported once per instance instead of on every request
+const hmacKey = pepper
+  ? crypto.subtle.importKey("raw", new TextEncoder().encode(pepper), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
+  : null;
+
 // Keyed with a server-only pepper, so a leaked table cannot be brute-forced on its own
 async function hashPin(deviceId: string, pin: string) {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", enc.encode(pepper), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return hex(await crypto.subtle.sign("HMAC", key, enc.encode(`${deviceId}:${pin}`)));
+  return hex(await crypto.subtle.sign("HMAC", await hmacKey!, new TextEncoder().encode(`${deviceId}:${pin}`)));
 }
 
 // Owners have a supervisor profile. Shop terminals are auth users whose id is the shop id.
+// Both lookups run at the same time.
 async function canUsePin(userId: string) {
-  const { data: profile } = await admin.from("profiles").select("role").eq("id", userId).maybeSingle();
-  if (profile?.role === "supervisor") return true;
-  const { data: shop } = await admin.from("shops").select("id").eq("id", userId).maybeSingle();
-  return !!shop;
+  const [{ data: profile }, { data: shop }] = await Promise.all([
+    admin.from("profiles").select("role").eq("id", userId).maybeSingle(),
+    admin.from("shops").select("id").eq("id", userId).maybeSingle(),
+  ]);
+  return profile?.role === "supervisor" || !!shop;
 }
+
+// Run after the response is sent, so the person does not wait for it
+const inBackground = (work: PromiseLike<unknown>) => {
+  const p = Promise.resolve(work).catch((e) => console.error("background task failed:", e));
+  // deno-lint-ignore no-explicit-any
+  const rt = (globalThis as any).EdgeRuntime;
+  if (rt?.waitUntil) rt.waitUntil(p);
+};
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -47,6 +63,10 @@ Deno.serve(async (req) => {
 
   try {
     const { action, pin, deviceId, deviceSecret } = await req.json();
+
+    // Sent by the PIN screen to wake this function. Does nothing else.
+    if (action === "warmup") return reply({ ok: true });
+
     const validPin = typeof pin === "string" && /^\d{4}$/.test(pin);
 
     // ── Register: needs a signed-in owner or shop ──
@@ -100,9 +120,13 @@ Deno.serve(async (req) => {
       return reply({ error: "wrong_pin", attemptsLeft: left });
     }
 
-    const { data: { user } } = await admin.auth.admin.getUserById(device.user_id);
+    // The user record and the permission check no longer wait for each other
+    const [{ data: { user } }, allowed] = await Promise.all([
+      admin.auth.admin.getUserById(device.user_id),
+      canUsePin(device.user_id),
+    ]);
     const banned = (user as { banned_until?: string } | null)?.banned_until;
-    if (!user?.email || (banned && new Date(banned) > new Date()) || !(await canUsePin(user.id))) {
+    if (!user?.email || (banned && new Date(banned) > new Date()) || !allowed) {
       await remove();
       return reply({ error: "revoked" });
     }
@@ -118,7 +142,9 @@ Deno.serve(async (req) => {
     });
     if (otpError || !auth.session) throw otpError ?? new Error("No session returned");
 
-    await admin.from("pin_devices").update({ attempts: 0, last_used_at: new Date().toISOString() }).eq("id", deviceId);
+    inBackground(
+      admin.from("pin_devices").update({ attempts: 0, last_used_at: new Date().toISOString() }).eq("id", deviceId),
+    );
 
     return reply({ accessToken: auth.session.access_token, refreshToken: auth.session.refresh_token });
   } catch (err) {
