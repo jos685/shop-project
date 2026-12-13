@@ -3,14 +3,14 @@
 export interface Holiday { title: string; name: string }
 
 const FIXED: Record<string, Holiday> = {
-  "01-01": { name: "Happy New Year", title: "Happy New Year" },
-  "05-01": { name: "Happy Labour Day", title: "Happy Labour Day" },
-  "06-01": { name: "Happy Madaraka Day", title: "Happy Madaraka Day" },
-  "10-10": { name: "Happy Mazingira Day", title: "Happy Mazingira Day" },
-  "10-20": { name: "Happy Mashujaa Day", title: "Happy Mashujaa Day" },
-  "12-12": { name: "Happy Jamhuri Day", title: "Happy Jamhuri Day" },
-  "12-25": { name: "Merry Christmas", title: "Merry Christmas" },
-  "12-26": { name: "Happy Boxing Day", title: "Happy Boxing Day" },
+  "01-01": { name: "Heri ya Mwaka Mpya!", title: "Happy New Year" },
+  "05-01": { name: "Heri ya Leba Dei!", title: "Happy Labour Day" },
+  "06-01": { name: "Heri ya Madaraka!", title: "Happy Madaraka Day" },
+  "10-10": { name: "Heri ya Mazingira!", title: "Happy Mazingira Day" },
+  "10-20": { name: "Heri ya Mashujaa!", title: "Happy Mashujaa Day" },
+  "12-12": { name: "Heri ya Jamhuri!", title: "Happy Jamhuri Day" },
+  "12-25": { name: "Merry Christmas", title: "Heri ya Krismasi!" },
+  "12-26": { name: "Happy Boxing Day", title: "Heri ya Boxing Day!" },
 };
 
 /*

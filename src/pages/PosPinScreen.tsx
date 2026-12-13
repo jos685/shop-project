@@ -54,9 +54,18 @@ export default function PosPinScreen({ shopName, onCancel }: { shopName: string;
 
   return (
     <div className={`pp-page${dark ? " ls-dark" : ""}`} style={themeVars(look, dark)}>
-      <img className="pp-watermark" src="/Qash.png" alt="" aria-hidden="true" />
-      <div className="pp-art" aria-hidden="true"><LoginScene id={look.id} /></div>
+      <div className="pp-card">
+      <div className="pp-art" aria-hidden="true">
+        <LoginScene id={look.id} />
+        <div className="pp-tagline">
+          {look.tagline[0]}
+          {look.tagline[1] && <><br />{look.tagline[1]}</>}
+          <div className="pp-tagline-sub">QashUp · POS Terminal</div>
+        </div>
+      </div>
 
+      <div className="pp-main">
+      <img className="pp-watermark" src="/Qash.png" alt="" aria-hidden="true" />
       <div className="pp-body">
         <div className="pp-avatar">{shopName ? shopName.substring(0, 2).toUpperCase() : "SH"}</div>
         <div className="pp-eyebrow">{look.icon} {look.title}</div>
@@ -101,6 +110,8 @@ export default function PosPinScreen({ shopName, onCancel }: { shopName: string;
             </button>
           ))}
         </div>
+      </div>
+      </div>
       </div>
     </div>
   );

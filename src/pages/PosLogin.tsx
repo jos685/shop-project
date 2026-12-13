@@ -20,19 +20,27 @@ export default function PosLogin() {
   const look = useLoginTheme();
   const isDarkForm = look.alwaysDark || dk;
 
-  const [hasPin, setHasPin] = useState(false);
-
-useEffect(() => {
-  if (hasPosPin()) {
+  // PIN saved on this device? Read once, before the first paint, so the PIN
+  // screen shows straight away with no flash of the password page.
+  const AUTO_OPEN_PIN = true; // false = only show the "Sign in with PIN" button
+  const savedPinShop = () => {
+    if (!hasPosPin()) return null;
     const data = getPosPinData();
-    const name = data?.shopName || data?.shop?.name;
-    if (data && name) {
-      setCachedShopName(name);
-      setHasPin(true);
-      setShowPin(true);   // remove for button-only
-    }
-  }
-}, []);
+    return data?.shopName || data?.shop?.name || null;
+  };
+  const [cachedShopName, setCachedShopName] = useState(() => savedPinShop() ?? "");
+  const [hasPin,   setHasPin]   = useState(() => !!savedPinShop());
+  const [showPin,  setShowPin]  = useState(() => AUTO_OPEN_PIN && !!savedPinShop());
+
+  // Back from the PIN screen to the password page. Re-check storage, because a
+  // revoked PIN is removed there and the PIN button should disappear.
+  const leavePin = () => {
+    const name = savedPinShop();
+    setHasPin(!!name);
+    if (name) setCachedShopName(name);
+    setError("");
+    setShowPin(false);
+  };
 
     const [installPrompt, setInstallPrompt] = useState<any>(null);
   const [isInstalled,   setIsInstalled]   = useState(() =>
@@ -73,9 +81,6 @@ useEffect(() => {
   const [error,        setError]        = useState("");
   const [shake,        setShake]        = useState(false);
 
-  const [showPin, setShowPin] = useState(false);
-  const [cachedShopName, setCachedShopName] = useState("");
-
   const triggerShake = () => { setShake(true); setTimeout(() => setShake(false), 400); };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -107,27 +112,12 @@ useEffect(() => {
     }
   };
 
-   useEffect(() => {
-    if (hasPosPin()) {
-      const data = getPosPinData();
-      // A fallback to grab the name from the nested shop object
-      const name = data?.shopName || data?.shop?.name; 
-      
-      if (data && name) {
-        setCachedShopName(name);
-        setShowPin(true);
-      }
-    }
-  }, []);
-
-
-
   const attemptsLeft = Math.max(0, 5 - security.failures);
   const isLocked     = security.isLocked;
 
 
   if (showPin) {
-  return <PosPinScreen shopName={cachedShopName} onCancel={() => setShowPin(false)} />;
+  return <PosPinScreen shopName={cachedShopName} onCancel={leavePin} />;
 }
   
 
