@@ -20,6 +20,20 @@ export default function PosLogin() {
   const look = useLoginTheme();
   const isDarkForm = look.alwaysDark || dk;
 
+  const [hasPin, setHasPin] = useState(false);
+
+useEffect(() => {
+  if (hasPosPin()) {
+    const data = getPosPinData();
+    const name = data?.shopName || data?.shop?.name;
+    if (data && name) {
+      setCachedShopName(name);
+      setHasPin(true);
+      setShowPin(true);   // remove for button-only
+    }
+  }
+}, []);
+
     const [installPrompt, setInstallPrompt] = useState<any>(null);
   const [isInstalled,   setIsInstalled]   = useState(() =>
     window.matchMedia("(display-mode: standalone)").matches ||
@@ -254,6 +268,21 @@ export default function PosLogin() {
             )}
           </button>
         </form>
+
+        {hasPin && (
+  <button
+    type="button"
+    className="ls-btn ls-btn-ghost"
+    onClick={() => { setError(""); setShowPin(true); }}
+    disabled={loading || isLocked}
+  >
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+      <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+    </svg>
+    Sign in with PIN
+  </button>
+)}
 
         {!isInstalled && (
           <>

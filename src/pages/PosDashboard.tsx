@@ -269,6 +269,56 @@ function useInView() {
   return { ref, seen };
 }
 
+// Remembers hide/show choice per device
+function useHideFlag(key: string) {
+  const [hidden, setHidden] = useState<boolean>(() => {
+    try { return localStorage.getItem(key) === "true"; } catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(key, String(hidden)); } catch {}
+  }, [key, hidden]);
+  return [hidden, setHidden] as const;
+}
+
+// A span (not a <button>) because it sits inside the clickable cards,
+// and nested buttons are invalid HTML.
+function EyeToggle({ hidden, onToggle, color, label }:
+  { hidden: boolean; onToggle: () => void; color: string; label: string }) {
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      aria-label={hidden ? `Show ${label}` : `Hide ${label}`}
+      aria-pressed={hidden}
+      onClick={e => { e.stopPropagation(); onToggle(); }}
+      onKeyDown={e => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault(); e.stopPropagation(); onToggle();
+        }
+      }}
+      style={{
+        width: 22, height: 22, borderRadius: 6, flexShrink: 0,
+        display: "inline-flex", alignItems: "center", justifyContent: "center",
+        color, cursor: "pointer", background: `${color}1a`,
+      }}>
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        {hidden ? (
+          <>
+            <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
+            <line x1="1" y1="1" x2="23" y2="23" />
+          </>
+        ) : (
+          <>
+            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+            <circle cx="12" cy="12" r="3" />
+          </>
+        )}
+      </svg>
+    </span>
+  );
+}
+
 export default function PosDashboard() {
   const { shop } = useShopAuth();
   const { theme } = useTheme();
@@ -277,6 +327,9 @@ export default function PosDashboard() {
   const width            = useWindowWidth();
   const isMobile         = width < 640;
   const isTwoCol         = width >= 960;
+  const [hideSales, setHideSales] = useHideFlag("pos-hide-sales");
+  const [hideStock, setHideStock] = useHideFlag("pos-hide-stock");
+  const MASK = "••••";
 
   const [queuedCount, setQueuedCount] = useState(0);
 const [queuedTotal, setQueuedTotal] = useState(0);
@@ -328,18 +381,25 @@ const recentLoading = coreQ.isPending || recentQ.data === undefined;
   };
 
   const topCards = [
-    { key: "sales",    icon: "🧾", label: "SALES",    col: "#fbbf24",
+
+        { key: "sales", icon: "🧾", label: "SALES", col: "#fbbf24",
       value: String(todayCount),
       sub: fmt(todayRev) + " net today",
+      eye: { hidden: hideSales, toggle: () => setHideSales(h => !h), maskValue: true },
       onClick: () => navigate("/pos/transactions") },
-    { key: "stock",    icon: "📦", label: "STOCK",    col: "#34d399",
+    { key: "stock", icon: "📦", label: "STOCK", col: "#34d399",
       value: String(stockCount),
       sub: lowCount > 0 ? `${lowCount} low stock` : "All healthy",
+      eye: { hidden: hideStock, toggle: () => setHideStock(h => !h), maskValue: true },
       onClick: () => navigate("/pos/info", { state: { tab: "stock" } }) },
+   
     { key: "requests", icon: "📋", label: "REQUESTS", col: theme.accent.cyan,
       value: String(pendingReqs),
       sub: pendingReqs > 0 ? "Needs reply" : "No pending",
       onClick: () => navigate("/pos/requests") },
+
+
+
     { key: "alerts",   icon: lowCount > 0 ? "⚠️" : "✅", label: "ALERTS", col: lowCount > 0 ? "#fbbf24" : "#34d399",
       value: String(lowCount),
       sub: lowCount > 0 ? "Low stock" : "Stock OK",
@@ -391,7 +451,7 @@ const recentLoading = coreQ.isPending || recentQ.data === undefined;
                 {/* ── Scan & Sell hero ── */}
                 <div className="section" style={{ animationDelay: "0.04s" }}>
           <button className="action-btn" onClick={() => navigate("/pos/scan")}
-            style={{ width: "100%", minHeight: isMobile ? "58vh" : 410, background: "linear-gradient(145deg,rgba(6,182,212,0.18),rgba(6,182,212,0.06))", border: "1px solid rgba(6,182,212,0.32)", borderRadius: 22, cursor: "pointer", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 16, boxShadow: "0 6px 32px rgba(6,182,212,0.12),inset 0 1px 0 rgba(255,255,255,0.05)", position: "relative", overflow: "hidden" }}>
+            style={{ width: "100%", minHeight: isMobile ? "50vh" : 300, background: "linear-gradient(145deg,rgba(6,182,212,0.18),rgba(6,182,212,0.06))", border: "1px solid rgba(6,182,212,0.32)", borderRadius: 22, cursor: "pointer", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 16, boxShadow: "0 6px 32px rgba(6,182,212,0.12),inset 0 1px 0 rgba(255,255,255,0.05)", position: "relative", overflow: "hidden" }}>
 
             {/* Watermark logo — fades into the gradient, sits behind all content */}
             <img
@@ -447,21 +507,29 @@ const recentLoading = coreQ.isPending || recentQ.data === undefined;
                 style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 14, padding: "13px 14px 11px", display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 2 }}>
                   <div style={{ width: 28, height: 28, borderRadius: 7, background: `${c.col}1a`, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13 }}>{c.icon}</div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  {c.eye && (
+                    <EyeToggle hidden={c.eye.hidden} onToggle={c.eye.toggle} color={c.col} label={c.label.toLowerCase()} />
+                  )}
                   <span style={{ fontSize: 9, fontFamily: theme.font.mono, color: c.col, letterSpacing: "0.12em" }}>{c.label}</span>
                 </div>
+                </div>
                 <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: isMobile ? 26 : 30, color: c.col, lineHeight: 1, minHeight: 32 }}>
-                  {loading ? <span style={{ opacity: 0.25, fontSize: 20 }}>—</span> : c.value}
+                  {loading ? <span style={{ opacity: 0.25, fontSize: 20 }}>—</span>
+                    : (c.eye?.hidden && c.eye.maskValue
+                        ? <span style={{ fontSize: 18, letterSpacing: "0.2em" }}>{MASK}</span>
+                        : c.value)}
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end" }}>
                   {loading ? <div /> : c.key === "sales" ? (
                     <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0, overflow: "hidden" }}>
                       <span style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: isMobile ? 15 : 17, color: "#fbbf24", lineHeight: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {fmt(todayRev)}
+                       {hideSales ? MASK : fmt(todayRev)}
                       </span>
                       <span style={{ fontSize: 9, fontFamily: theme.font.mono, color: theme.text.muted }}>net today</span>
                     </div>
                   ) : (
-                    <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, lineHeight: 1.35, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "85%" }}>{c.sub}</div>
+                    <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, lineHeight: 1.35, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "85%" }}>{c.eye?.hidden ? MASK : c.sub} </div>
                   )}
                   <span style={{ fontSize: 11, color: "rgba(255,255,255,0.18)", flexShrink: 0 }}>→</span>
                 </div>
@@ -499,10 +567,13 @@ const recentLoading = coreQ.isPending || recentQ.data === undefined;
           <div style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 18, padding: "18px 18px 16px" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
               <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 15 }}>My Stock</div>
-              <button onClick={() => navigate("/pos/info", { state: { tab: "stock" } })}
-                style={{ background: "none", border: "none", color: theme.accent.cyan, fontFamily: theme.font.mono, fontSize: 11, cursor: "pointer", padding: 0 }}>
-                View all →
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <EyeToggle hidden={hideStock} onToggle={() => setHideStock(h => !h)} color={theme.accent.cyan} label="stock numbers" />
+                <button onClick={() => navigate("/pos/info", { state: { tab: "stock" } })}
+                  style={{ background: "none", border: "none", color: theme.accent.cyan, fontFamily: theme.font.mono, fontSize: 11, cursor: "pointer", padding: 0 }}>
+                  View all →
+                </button>
+              </div>
             </div>
             {loading
               ? <div style={{ height: 120, display: "flex", alignItems: "center", justifyContent: "center" }}>{spin}</div>
@@ -524,7 +595,7 @@ const recentLoading = coreQ.isPending || recentQ.data === undefined;
                                 </span>
                               )}
                             </span>
-                            <span style={{ fontSize: 12, fontFamily: theme.font.mono, fontWeight: 700, color: col, flexShrink: 0 }}>{r.remaining} left</span>
+                            <span style={{ fontSize: 12, fontFamily: theme.font.mono, fontWeight: 700, color: col, flexShrink: 0 }}>{hideStock ? `${MASK} left` : `${r.remaining} left`}</span>
                           </div>
                           <div style={{ height: 5, borderRadius: 3, background: "rgba(255,255,255,0.07)" }}>
                             <div style={{ height: "100%", width: `${Math.max(pct * 100, 2)}%`, background: col, borderRadius: 3, transition: "width 0.5s ease" }} />
@@ -552,8 +623,8 @@ const recentLoading = coreQ.isPending || recentQ.data === undefined;
                 <div>
                   <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 15 }}>Payment Split</div>
                   <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 2 }}>
-                    {fmt(todayRev)} net · {todayCount} sale{todayCount !== 1 ? "s" : ""} today
-                    {returnsAmt > 0 && <span style={{ color: "#f87171", marginLeft: 6 }}>↩ -{fmt(returnsAmt)} returned</span>}
+                   {hideSales ? `${MASK} net` : `${fmt(todayRev)} net`} · {hideSales ? MASK : todayCount} sale{todayCount !== 1 ? "s" : ""} today
+                    {returnsAmt > 0 && <span style={{ color: "#f87171", marginLeft: 6 }}>↩ -{hideSales ? MASK : fmt(returnsAmt)} returned</span>}
                   </div>
                 </div>
                 <button onClick={() => navigate("/pos/info", { state: { tab: "expenses" } })}
@@ -568,7 +639,7 @@ const recentLoading = coreQ.isPending || recentQ.data === undefined;
                     <div key={r.label}>
                       <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, fontFamily: theme.font.mono, marginBottom: 5 }}>
                         <span style={{ color: theme.text.secondary }}>{r.icon} {r.label}</span>
-                        <span style={{ color: r.col, fontWeight: 600 }}>{pct.toFixed(0)}% · {fmt(r.amount)}</span>
+                        <span style={{ color: r.col, fontWeight: 600 }}>{pct.toFixed(0)}% · {hideSales ? MASK : fmt(r.amount)}</span>
                       </div>
                       <div style={{ height: 7, borderRadius: 4, background: "rgba(255,255,255,0.06)" }}>
                         <div style={{ height: "100%", width: `${pct}%`, background: r.col, borderRadius: 4, transition: "width 0.6s ease" }} />
