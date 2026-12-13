@@ -10,12 +10,9 @@ export interface BusinessInfo {
 const EMPTY: BusinessInfo = { businessName: "", phone: "", logoUrl: null };
 
 /**
- * Fetches the shop owner's public business info (name, phone, logo).
- * Cache-first: reads localStorage synchronously so offline receipts render,
- * then refreshes from Supabase when online.
- *
- * Cache key is scoped per shop, not per owner, so two shops under the same
- * owner don't accidentally share a cached name.
+ * Owner's public business info. Shows the cached copy first (works offline),
+ * then refreshes on load, on change, on reconnect, on tab focus and every minute.
+ * Cache is scoped per shop.
  */
 export function useBusinessInfo(shop: { id: string; owner_id: string; name?: string } | null | undefined) {
   const cacheKey = shop ? `pos_business_${shop.id}` : null;
@@ -29,7 +26,7 @@ export function useBusinessInfo(shop: { id: string; owner_id: string; name?: str
     return EMPTY;
   });
 
-  // Fall back to shop.name immediately if we have nothing cached yet
+  // Fall back to shop.name if nothing is cached yet
   useEffect(() => {
     if (shop?.name && !info.businessName) {
       setInfo(prev => ({ ...prev, businessName: shop.name! }));
@@ -39,9 +36,10 @@ export function useBusinessInfo(shop: { id: string; owner_id: string; name?: str
 
   useEffect(() => {
     if (!shop || !cacheKey) return;
-
     let cancelled = false;
-    (async () => {
+
+    const refresh = async () => {
+      if (!navigator.onLine) return;
       try {
         const { data, error } = await supabase
           .from("profiles")
@@ -56,15 +54,35 @@ export function useBusinessInfo(shop: { id: string; owner_id: string; name?: str
           phone:        (data.phone as string) || "",
           logoUrl:      (data.logo_url as string) || null,
         };
-
         setInfo(fresh);
         try { localStorage.setItem(cacheKey, JSON.stringify(fresh)); } catch {}
       } catch {
-        // offline or transient — keep whatever cache we had
+        // offline or transient: keep the cache
       }
-    })();
+    };
 
-    return () => { cancelled = true; };
+    const onVisible = () => { if (document.visibilityState === "visible") refresh(); };
+
+    refresh();
+    const timer = setInterval(onVisible, 60_000);
+    window.addEventListener("online", refresh);
+    document.addEventListener("visibilitychange", onVisible);
+
+    // Unique name: several components can use this hook at once
+    const channel = supabase
+      .channel(`business-info-${shop.id}-${crypto.randomUUID()}`)
+      .on("postgres_changes",
+        { event: "UPDATE", schema: "public", table: "profiles", filter: `id=eq.${shop.owner_id}` },
+        () => { refresh(); })
+      .subscribe();
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      window.removeEventListener("online", refresh);
+      document.removeEventListener("visibilitychange", onVisible);
+      supabase.removeChannel(channel);
+    };
   }, [shop?.id, shop?.owner_id, cacheKey]);
 
   return info;

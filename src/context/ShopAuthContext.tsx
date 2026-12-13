@@ -38,6 +38,42 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
   const [hasAuthSession, setHasAuthSession] = useState(false);
   const sessionTokenRef = useRef<string | null>(null); // used in beforeunload
 
+  // Keep the cached shop name and location current
+  useEffect(() => {
+    if (!shop?.id || !hasAuthSession) return;
+    const shopId = shop.id;
+
+    const refreshShop = async () => {
+      if (!navigator.onLine) return;
+      const { data, error } = await supabase
+        .from("shops")
+        .select("name, location")
+        .eq("id", shopId)
+        .single();
+      if (error || !data) { console.warn("[ShopAuth] shop refresh failed", error); return; }
+
+      setShop(prev => {
+        if (!prev || prev.id !== shopId) return prev;
+        if (prev.name === data.name && prev.location === data.location) return prev;
+        const next = { ...prev, name: data.name, location: data.location };
+        localStorage.setItem(SESSION_KEY, JSON.stringify(next));
+        return next;
+      });
+    };
+
+    const onVisible = () => { if (document.visibilityState === "visible") refreshShop(); };
+
+    refreshShop();
+    const timer = setInterval(onVisible, CHECK_INTERVAL);
+    window.addEventListener("online", refreshShop);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("online", refreshShop);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [shop?.id, hasAuthSession]);
+
   // ── Declared first: the effects below depend on these ──
   const clearLastSeen = useCallback((shopId: string) => {
     const token = sessionTokenRef.current ?? SUPABASE_ANON_KEY;
