@@ -236,8 +236,8 @@ async function syncOne(sale: QueuedSale): Promise<"success" | "stock_error" | "d
   return "success";
 }
 
-export async function syncAll(): Promise<{ synced: number; failed: number }> {
-  const queue = getQueue();
+export async function syncAll(shopId: string): Promise<{ synced: number; failed: number }> {
+  const queue = getQueue().filter(s => s.shopId === shopId);
   let synced = 0, failed = 0;
   for (const sale of queue) {
     const result = await syncOne(sale);
@@ -245,7 +245,7 @@ export async function syncAll(): Promise<{ synced: number; failed: number }> {
     else failed++;
   }
   // Also sync misc items (requests + expenses)
-  const miscResult = await syncAllMisc();
+  const miscResult = await syncAllMisc(shopId);
   synced += miscResult.synced;
   failed += miscResult.failed;
   return { synced, failed };
@@ -311,8 +311,8 @@ function dequeueMisc(id: string) {
   localStorage.setItem(MISC_KEY, JSON.stringify(updated));
 }
 
-async function syncAllMisc(): Promise<{ synced: number; failed: number }> {
-  const items = getMiscQueue();
+async function syncAllMisc(shopId: string): Promise<{ synced: number; failed: number }> {
+  const items = getMiscQueue().filter(i => i.shopId === shopId);
   let synced = 0, failed = 0;
   for (const item of items) {
     let err = null;

@@ -9,7 +9,8 @@ import { getQueue, type QueuedSale } from "../lib/offlineQueue";
 import WhatsAppSendModal from "../components/WhatsAppSendModal";
 import { useBusinessInfo } from "../lib/useBusinessInfo";
 import type { ReceiptData } from "../lib/receipt";
-
+import { friendlyError } from "../lib/friendlyError";
+import { useHideFlag, EyeToggle } from "../lib/hideValues";
 
 const fmt = (n: number) => `KSh ${n.toLocaleString()}`;
 
@@ -343,6 +344,8 @@ export default function PosTransactionsPage() {
   const { theme } = useTheme();
   const { pendingCount } = useNetwork();
   const navigate = useNavigate();
+  const [hideAmounts, setHideAmounts] = useHideFlag("pos-hide-sales");
+  const MASK = "••••";
   const [receiptChoice, setReceiptChoice] = useState<SaleGroup | null>(null);
 
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
@@ -473,7 +476,7 @@ const sellerOptions = (sellersQ.data ?? []).map((s: any) => ({ id: s.agent_id, n
 
 // Values the rest of your page already uses, now derived from the query
 const loading           = txQ.isPending;
-const fetchError        = txQ.error ? (txQ.error as Error).message : null;
+const fetchError        = txQ.error ? friendlyError(txQ.error, "Please try again.") : null;
 const hasNextPage       = txQ.data?.hasNext ?? false;
 const summary           = txQ.data?.summary ?? null;
 const shopExpenses      = txQ.data?.expenses ?? [];
@@ -783,7 +786,7 @@ async function handleReplace() {
 
   // 1) Return rows — has error check
   const { error: retErr } = await supabase.rpc("insert_transaction_returns", { p_rows: returnRows });
-  if (retErr) { setReplaceError(retErr.message); return; }
+  if (retErr) { setReplaceError(friendlyError(retErr)); return; }
 
   // 2) New sale rows — go through the RPC, same as handleSubmitSale
   const totalOutgoing = replaceOutgoing.reduce((s, o) => s + o.qty * o.price, 0);
@@ -817,7 +820,7 @@ const newSaleRows = replaceOutgoing.map(o => {
   const { error: saleErr } = await supabase.rpc("insert_shop_transaction", {
     p_rows: newSaleRows,
   });
-  if (saleErr) { setReplaceError(saleErr.message); return; }
+  if (saleErr) { setReplaceError(friendlyError(saleErr)); return; }
 
   // 3) Only now touch stock — both inserts succeeded
   const stockErrors: string[] = [];
@@ -848,7 +851,7 @@ const newSaleRows = replaceOutgoing.map(o => {
     fetchTransactions(true);
   }, 1400);
 } catch (e: any) {
-  setReplaceError(e.message ?? "Unknown error");
+  setReplaceError(friendlyError(e));
 } finally {
   setReplaceProcessing(false);
 }
@@ -1029,7 +1032,7 @@ async function handleSavePayment() {
     // Notify dashboard / reports widgets
     window.dispatchEvent(new CustomEvent("shop:new_sale", { detail: { shopId: shop.id } }));
   } catch (e: any) {
-    setPmError(e.message ?? "Failed to update payment method");
+    setPmError(friendlyError(e, "Failed to update payment method."));
   } finally {
     setPmProcessing(false);
   }
@@ -1058,7 +1061,7 @@ async function handleSavePayment() {
       // Notify other components (like reports or dashboard) that data changed
       window.dispatchEvent(new CustomEvent("shop:new_sale", { detail: { shopId: shop?.id } })); 
     } catch (e: any) {
-      setDateEditError(e.message || "Failed to update transaction date.");
+      setDateEditError(friendlyError(e, "Failed to update transaction date."));
     } finally {
       setDateEditProcessing(false);
     }
@@ -1194,7 +1197,7 @@ async function handleSavePayment() {
    
       const { error } = await supabase.rpc("insert_transaction_returns", { p_rows: rows });
     
-      if (error) { setReturnError(error.message); setReturnProcessing(false); return; }
+      if (error) { setReturnError(friendlyError(error)); setReturnProcessing(false); return; }
 
       // ─── UPDATE SHOP ALLOCATION STOCK USING RPC (bypasses RLS) ────
             for (const item of toReturn) {
@@ -1288,13 +1291,11 @@ async function handleSavePayment() {
         setReturnSuccess(false);
       }, 1500);
     } catch (e: any) {
-      setReturnError(e.message ?? "Unknown error");
+      setReturnError(friendlyError(e));
     } finally {
       setReturnProcessing(false);
     }
   }
-
-  
 
   const goToPage = (p: number) => {
     if (p < 1) return;
@@ -2188,12 +2189,17 @@ return (
             ...(queuedSales.length > 0
               ? [{ label: "Queued", value: fmt(queuedTotal), color: "#fbbf24" }]
               : []),
-          ].map(({ label, value, color }) => (
-            <div key={label} style={{ background: label === "Queued" ? "rgba(251,191,36,0.06)" : theme.bg.card, border: `1px solid ${label === "Queued" ? "rgba(251,191,36,0.25)" : theme.border.default}`, borderRadius: 12, padding: "11px 12px" }}>
-              <div style={{ fontSize: 9, fontFamily: theme.font.mono, color: label === "Queued" ? "#fbbf24" : theme.text.muted, textTransform: "uppercase", letterSpacing: "0.07em", marginBottom: 5 }}>{label}</div>
-              <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 14, color, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{value}</div>
-            </div>
-          ))}
+              ].map(({ label, value, color }) => (
+              <div key={label} style={{ background: label === "Queued" ? "rgba(251,191,36,0.06)" : theme.bg.card, border: `1px solid ${label === "Queued" ? "rgba(251,191,36,0.25)" : theme.border.default}`, borderRadius: 12, padding: "11px 12px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 5 }}>
+                  <div style={{ fontSize: 9, fontFamily: theme.font.mono, color: label === "Queued" ? "#fbbf24" : theme.text.muted, textTransform: "uppercase", letterSpacing: "0.07em", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</div>
+                  <EyeToggle hidden={hideAmounts} onToggle={() => setHideAmounts(h => !h)} color={color} label={label.toLowerCase()} />
+                </div>
+                <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 14, color, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {hideAmounts ? MASK : value}
+                </div>
+              </div>
+            ))}
         </div>
         {totalRefunded > 0 && (
         <div style={{

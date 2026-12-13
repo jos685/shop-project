@@ -1039,7 +1039,7 @@ const pagedCreditGroups = filteredCreditGroups.slice((safeCreditPage - 1) * CRED
 const tabs: { key: ActiveTab; label: string }[] = [
   { key: "credit",     label: `📝 Credit (${counts.openCredit})` },
   { key: "expenses",   label: `💸 Expenses (${counts.expenses})` },
-  { key: "outsourced", label: "🏬 Outsourced" },
+  { key: "outsourced", label: `🏬 Outsourced (${counts.outsourced})` },
   { key: "requests",   label: `📋 Requests${counts.pendingRequests > 0 ? ` (${counts.pendingRequests})` : ""}` },
 ];
 

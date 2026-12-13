@@ -43,9 +43,8 @@ function LoadingScreen() {
 }
 
 function PosApp() {
-  const { shop, loading, hasAuthSession, logout } = useShopAuth();
+  const { shop, loading, hasAuthSession, isOfflineMode } = useShopAuth();
   const [showTour, setShowTour] = useState(false);
-  const [authTimeout, setAuthTimeout] = useState(false);
 
   useSaleRefresh(); // Custom hook to listen for sale and stock change events and refresh queries
 
@@ -54,25 +53,6 @@ function PosApp() {
     window.addEventListener("shop:start-tour", handler);
     return () => window.removeEventListener("shop:start-tour", handler);
   }, []);
-
-   // ── Safety net: If the session takes too long to hydrate, pause and show a Retry UI.
-  useEffect(() => {
-    // If we are fully loaded, or already have a session, or are offline, clear any timer and exit
-    if (!shop || hasAuthSession || loading) {
-      setAuthTimeout(false);
-      return;
-    }
-
-    const t = setTimeout(() => {
-      // Double check: only show the error if we are still waiting AND we aren't offline
-      if (!hasAuthSession && navigator.onLine) {
-        console.warn("Auth session taking too long to hydrate");
-        setAuthTimeout(true);
-      }
-    }, 15_000);
-
-    return () => clearTimeout(t);
-  }, [shop, hasAuthSession, loading]);
 
   // 1. Auth still hydrating
   if (loading) return <LoadingScreen />;
@@ -91,46 +71,8 @@ function PosApp() {
     );
   }
 
-  // 3. Logged in but no Supabase JWT yet
-   if (!hasAuthSession) {
-    if (authTimeout) {
-      return (
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100vh", padding: 20, textAlign: "center", background: "#0f172a", color: "#fff" }}>
-          <div style={{ fontSize: 48, marginBottom: 16 }}>📡</div>
-          <h2 style={{ fontFamily: "Syne, sans-serif", marginBottom: 12 }}>Connection Issue</h2>
-          <p style={{ color: "#94a3b8", marginBottom: 24, maxWidth: 300, fontFamily: "monospace", fontSize: 13 }}>
-            We're having trouble verifying your secure session. This usually happens due to a slow internet connection.
-          </p>
-          
-          <button 
-            onClick={() => window.location.reload()} 
-            style={{ padding: "14px 28px", background: "#06b6d4", color: "#fff", border: "none", borderRadius: 12, fontWeight: "bold", cursor: "pointer", fontSize: 14, marginBottom: 12 }}
-          >
-            🔄 Retry Connection
-          </button>
-
-          {/* Add this button so they can skip the wait and work offline */}
-          <button 
-            onClick={() => {
-              // Force the app to treat the session as active so they can use the POS offline
-              window.dispatchEvent(new CustomEvent("force-offline-mode"));
-            }} 
-            style={{ padding: "14px 28px", background: "transparent", border: "1px solid #06b6d4", color: "#06b6d4", borderRadius: 12, fontWeight: "bold", cursor: "pointer", fontSize: 14, marginBottom: 24 }}
-          >
-            ⚡ Continue in Offline Mode
-          </button>
-
-          <button 
-            onClick={logout} 
-            style={{ background: "none", border: "none", color: "#64748b", textDecoration: "underline", cursor: "pointer", fontSize: 12 }}
-          >
-            Sign out and use another account
-          </button>
-        </div>
-      );
-    }
-    return <LoadingScreen />;
-  }
+  // 3. Waiting for the session check (offline mode may continue)
+  if (!hasAuthSession && !isOfflineMode) return <LoadingScreen />;
 
   // 4. Fully authed
   return (

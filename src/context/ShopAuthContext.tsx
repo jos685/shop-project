@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, useEffect, useRef, useCallback } from "react";
+import { isAuthRetryableFetchError } from "@supabase/supabase-js";
 import { supabase } from "../lib/supabase";
 import type { ShopSession } from "../lib/supabase";
 import type { ReactNode } from "react";
@@ -6,80 +7,103 @@ import { cachePosOfflineAuth, verifyPosOfflineCredentialsDetailed } from "../lib
 import { verifyPosPin } from "../lib/posPinAuth";
 import { useIdleTimeout, touchActivity, isIdleExpired } from "../hooks/useIdleTimeout";
 
-
 interface ShopAuthContextType {
   shop: ShopSession | null;
   loading: boolean;
   isOfflineMode: boolean;
   signInWithPin: (pin: string) => Promise<string | null>;
-  
-  /** True when a local shop session exists (user is "logged in").
- *  Does NOT guarantee the JWT is currently valid — RLS-protected
- *  inserts may still fail if the token has expired. Use refreshAuthSession()
- *  to check JWT health, or just let the offline queue catch failed writes. */
-hasAuthSession: boolean;
+  /** True only when Supabase holds a real session. */
+  hasAuthSession: boolean;
   login: (businessCode: string, shopCode: string, password: string) => Promise<string | null>;
   logout: () => void;
-  /** Tries to refresh the Supabase JWT; returns true if session is now valid. */
+  /** Tries to refresh the JWT. Returns true if valid, or if we are just offline. */
   refreshAuthSession: () => Promise<boolean>;
 }
 
 const ShopAuthContext = createContext<ShopAuthContextType | null>(null);
 
-
-
 const SESSION_KEY    = "pos_shop_session";
-// const TIMEOUT_MS     = 30 * 60 * 1000; // 30 minutes of inactivity
-const CHECK_INTERVAL = 60 * 1000;       // check every minute
+const CHECK_INTERVAL = 60 * 1000; // presence heartbeat
 
 const SUPABASE_URL      = import.meta.env.VITE_SUPABASE_URL as string;
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
+
+const isNetworkProblem = (error: unknown) =>
+  !navigator.onLine || isAuthRetryableFetchError(error);
 
 export function ShopAuthProvider({ children }: { children: ReactNode }) {
   const [shop, setShop] = useState<ShopSession | null>(null);
   const [loading, setLoading] = useState(true);
   const [isOfflineMode, setIsOfflineMode] = useState(false);
-  // Seed from the stored session flag (fast, synchronous) then keep live with onAuthStateChange
-  const storedSession = (() => {
-    try { return JSON.parse(localStorage.getItem(SESSION_KEY) ?? "null"); } catch { return null; }
-  })();
-  const [hasAuthSession, setHasAuthSession] = useState<boolean>(
-    storedSession?.authProvisioned === true
-  );
-  // const lastActivityRef   = useRef<number>(Date.now());
-  const sessionTokenRef   = useRef<string | null>(null);  // kept in sync for use in beforeunload
+  const [hasAuthSession, setHasAuthSession] = useState(false);
+  const sessionTokenRef = useRef<string | null>(null); // used in beforeunload
 
-  // In src/context/ShopAuthContext.tsx
+  // ── Declared first: the effects below depend on these ──
+  const clearLastSeen = useCallback((shopId: string) => {
+    const token = sessionTokenRef.current ?? SUPABASE_ANON_KEY;
+    fetch(`${SUPABASE_URL}/rest/v1/shops?id=eq.${shopId}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type":  "application/json",
+        "apikey":        SUPABASE_ANON_KEY,
+        "Authorization": `Bearer ${token}`,
+        "Prefer":        "return=minimal",
+      },
+      body: JSON.stringify({ last_seen: null }),
+      keepalive: true,
+    }).catch(() => {});
+  }, []);
+
+  const lockSession = useCallback(() => {
+    setShop(current => {
+      if (current) clearLastSeen(current.id);
+      return null;
+    });
+    localStorage.removeItem(SESSION_KEY);
+    setIsOfflineMode(false);
+  }, [clearLastSeen]);
+
+  const logout = useCallback(() => {
+    lockSession();
+    supabase.auth.signOut({ scope: "local" }).catch(() => {});
+    Object.keys(localStorage).forEach(key => {
+      if (key.startsWith("sb-") && key.endsWith("-auth-token")) localStorage.removeItem(key);
+    });
+  }, [lockSession]);
+
+  const pingLastSeen = useCallback(async (shopId: string) => {
+    await supabase.rpc("ping_shop_presence", { p_shop_id: shopId });
+  }, []);
+
+  useIdleTimeout(!!shop, lockSession);
 
   const signInWithPin = async (pin: string): Promise<string | null> => {
-  const result = await verifyPosPin(pin);
+    const result = await verifyPosPin(pin);
 
-  if (!result.ok) {
-    if (result.reason === "wrong_pin") return `Incorrect passcode. ${result.attemptsLeft} attempts left.`;
-    if (result.reason === "revoked") return "PIN no longer valid. Please sign in with password.";
-    return "Can't reach the server. Check your connection and try again.";
-  }
+    if (!result.ok) {
+      if (result.reason === "wrong_pin") return `Incorrect passcode. ${result.attemptsLeft} attempts left.`;
+      if (result.reason === "revoked") return "PIN no longer valid. Please sign in with password.";
+      return "Can't reach the server. Check your connection and try again.";
+    }
 
-  const { error } = await supabase.auth.setSession({
-    access_token: result.accessToken,
-    refresh_token: result.refreshToken,
-  });
-  if (error) return "Sign in failed. Please try again.";
+    const { error } = await supabase.auth.setSession({
+      access_token: result.accessToken,
+      refresh_token: result.refreshToken,
+    });
+    if (error) return "Sign in failed. Please try again.";
 
-  const shopSession = { ...result.shop, authProvisioned: true };
-  localStorage.setItem(SESSION_KEY, JSON.stringify(shopSession));
-  touchActivity();
-  setShop(shopSession);
-  setHasAuthSession(true);
-  setIsOfflineMode(false);
-  pingLastSeen(shopSession.id);
-  return null;
-};
+    const shopSession = { ...result.shop, authProvisioned: true };
+    localStorage.setItem(SESSION_KEY, JSON.stringify(shopSession));
+    touchActivity();
+    setShop(shopSession);
+    setHasAuthSession(true);
+    setIsOfflineMode(false);
+    pingLastSeen(shopSession.id);
+    return null;
+  };
 
-  // Keep sessionTokenRef + hasAuthSession in sync with Supabase auth state.
-  // Also write authProvisioned=true into localStorage whenever a real session appears,
-  // so the setup banner never re-surfaces after a successful auth fix.
-    useEffect(() => {
+  // ── Keep state in step with Supabase auth ──
+  useEffect(() => {
     const markProvisioned = () => {
       try {
         const raw = localStorage.getItem(SESSION_KEY);
@@ -92,153 +116,64 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
       } catch {}
     };
 
-    supabase.auth.getSession().then(({ data }) => {
-      const has = !!data?.session;
-      
-      if (has) {
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (data.session) {
         setHasAuthSession(true);
         sessionTokenRef.current = data.session.access_token;
         markProvisioned();
-      } else {
-        // If we have a stored shop session, NEVER log them out just because the JWT is missing.
-        // They can keep using the POS offline, and we will try to re-auth when they go online.
-        const hasStored = !!localStorage.getItem(SESSION_KEY);
-        if (hasStored) {
-          console.warn("No JWT session found, but keeping local shop session active.");
-          setHasAuthSession(true); 
-        } else {
-          setHasAuthSession(false);
-        }
+        return;
       }
+      setHasAuthSession(false);
+      if (!localStorage.getItem(SESSION_KEY)) return;
+      // Offline: let them keep selling. Online with no session: back to login.
+      if (isNetworkProblem(error)) setIsOfflineMode(true);
+      else lockSession();
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       sessionTokenRef.current = session?.access_token ?? null;
-      
+
       if (session) {
         setHasAuthSession(true);
+        setIsOfflineMode(false);
         markProvisioned();
-      } else {
-        // IGNORE SIGNED_OUT events if we have a local session!
-        // The SDK emits this when the network drops mid-refresh. 
-        const hasStored = !!localStorage.getItem(SESSION_KEY);
-        if (hasStored) {
-          console.warn("Ignored auth state drop. Local shop session is still valid.");
-          // Do NOT setHasAuthSession(false) here. 
-        } else {
-          setHasAuthSession(false);
-        }
+      } else if (event === "SIGNED_OUT") {
+        setHasAuthSession(false);
+        if (navigator.onLine) lockSession();
+        else setIsOfflineMode(true);
       }
     });
     return () => subscription.unsubscribe();
-  }, []);
+  }, [lockSession]);
 
-    /** Re-checks with the Supabase server that the JWT is still valid.
-   *  Returns true if a usable session is active after the attempt. */
-      const refreshAuthSession = useCallback(async (): Promise<boolean> => {
-    try {
-      const { data, error } = await supabase.auth.refreshSession();
-      
-      // If it succeeded, great.
-      if (!error && data?.session) {
-        setHasAuthSession(true);
-        return true;
-      }
-
-      // If it failed, check if we have a local session.
-      const hasStored = !!localStorage.getItem(SESSION_KEY);
-      
-      // If the error is a network error (e.g. "Failed to fetch"), and we have a local session, 
-      // we return true to tell the caller "we are fine, just offline".
-      if (hasStored && (error?.message?.includes("fetch") || !navigator.onLine)) {
-        console.warn("Auth refresh failed due to network. Keeping local session.");
-        return true; 
-      }
-
-      // If the token was explicitly rejected by the server (invalid_grant), then we clear it.
-      if (!hasStored) {
-        setHasAuthSession(false);
-      }
-      return false;
-      
-    } catch (err) {
-      // Catch any unexpected throws (e.g., DNS resolution failure)
-      const hasStored = !!localStorage.getItem(SESSION_KEY);
-      if (hasStored) return true; 
-      return false;
+  const refreshAuthSession = useCallback(async (): Promise<boolean> => {
+    const { data, error } = await supabase.auth.refreshSession();
+    if (data.session) {
+      setHasAuthSession(true);
+      setIsOfflineMode(false);
+      return true;
     }
-  }, []);
+    if (isNetworkProblem(error)) return true; // just offline
+    setHasAuthSession(false);
+    lockSession();
+    return false;
+  }, [lockSession]);
 
-  // Attempt to refresh the token when network is restored
+  // Refresh when the network returns or the tab becomes visible
   useEffect(() => {
-    const handleOnline = async () => {
-      console.log("Network restored. Refreshing auth session...");
-      const ok = await refreshAuthSession();
-      if (!ok) {
-        console.warn("Could not refresh auth session after coming online.");
-      }
+    const handleOnline = () => { refreshAuthSession(); };
+    const handleVisible = () => {
+      if (document.visibilityState === "visible" && navigator.onLine) refreshAuthSession();
     };
     window.addEventListener("online", handleOnline);
-    return () => window.removeEventListener("online", handleOnline);
-  }, [refreshAuthSession]);
-
-    // Attempt to refresh the token when the tab becomes visible (e.g. phone unlocked)
-  useEffect(() => {
-    const handleVisible = () => {
-      if (document.visibilityState === "visible" && navigator.onLine) {
-        console.log("Tab visible. Refreshing auth session...");
-        refreshAuthSession();
-      }
-    };
     document.addEventListener("visibilitychange", handleVisible);
-    return () => document.removeEventListener("visibilitychange", handleVisible);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      document.removeEventListener("visibilitychange", handleVisible);
+    };
   }, [refreshAuthSession]);
 
-  // Fire-and-forget: set shops.last_seen = null via keepalive fetch
-  // Works both during normal operation and during tab close (beforeunload)
-  const clearLastSeen = useCallback((shopId: string) => {
-    const token = sessionTokenRef.current ?? SUPABASE_ANON_KEY;
-    fetch(`${SUPABASE_URL}/rest/v1/shops?id=eq.${shopId}`, {
-      method: "PATCH",
-      headers: {
-        "Content-Type":  "application/json",
-        "apikey":        SUPABASE_ANON_KEY,
-        "Authorization": `Bearer ${token}`,
-        "Prefer":        "return=minimal",
-      },
-      body:      JSON.stringify({ last_seen: null }),
-      keepalive: true, // completes even if the page is closing
-    }).catch(() => {});
-  }, []);
-
-   const lockSession = useCallback(() => {
-  setShop(current => {
-    if (current) clearLastSeen(current.id);
-    return null;
-  });
-  localStorage.removeItem(SESSION_KEY);
-  setIsOfflineMode(false);
-}, [clearLastSeen]);
-
-const logout = useCallback(() => {
-  lockSession();
-  supabase.auth.signOut({ scope: "local" }).catch(() => {});
-  Object.keys(localStorage).forEach(key => {
-    if (key.startsWith("sb-") && key.endsWith("-auth-token")) localStorage.removeItem(key);
-  });
-}, [lockSession]);
-
-useIdleTimeout(!!shop, lockSession);
-
-  // Reset the inactivity clock on any user interaction
-  // useEffect(() => {
-  //   const touch = () => { lastActivityRef.current = Date.now(); };
-  //   const events = ["mousemove", "mousedown", "keydown", "touchstart", "scroll", "click"];
-  //   events.forEach(e => document.addEventListener(e, touch, { passive: true }));
-  //   return () => events.forEach(e => document.removeEventListener(e, touch));
-  // }, []);
-
-  // Clear last_seen when the tab/browser closes — prevents ghost "ONLINE" status
+  // Clear last_seen when the tab closes
   useEffect(() => {
     if (!shop) return;
     const handleBeforeUnload = () => clearLastSeen(shop.id);
@@ -246,44 +181,32 @@ useIdleTimeout(!!shop, lockSession);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, [shop, clearLastSeen]);
 
-  // Update shops.last_seen so the owner dashboard can detect this shop as online
-  const pingLastSeen = useCallback(async (shopId: string) => {
-    await supabase.rpc("ping_shop_presence", { p_shop_id: shopId });
-  }, []);
-
-  // Check for inactivity every minute — auto-logout when session exists, also heartbeat last_seen
-// Keep the shop presence updated every minute.
-// This does NOT log the user out for inactivity.
-useEffect(() => {
-  const timer = setInterval(() => {
-    setShop(current => {
-      if (!current) return current;
-
-      pingLastSeen(current.id);
-
-      return current;
-    });
-  }, CHECK_INTERVAL);
-
-  return () => clearInterval(timer);
-}, [pingLastSeen]);
-
+  // Presence heartbeat
   useEffect(() => {
-    // Restore session from localStorage on load
+    const timer = setInterval(() => {
+      setShop(current => {
+        if (current) pingLastSeen(current.id);
+        return current;
+      });
+    }, CHECK_INTERVAL);
+    return () => clearInterval(timer);
+  }, [pingLastSeen]);
+
+  // Restore the shop from localStorage on load
+  useEffect(() => {
     try {
       const stored = localStorage.getItem(SESSION_KEY);
       if (stored) {
         const session = JSON.parse(stored);
-        // Discard old sessions that are missing owner_id — forces a fresh login
         if (session?.owner_id && !isIdleExpired()) { setShop(session); pingLastSeen(session.id); }
-         else localStorage.removeItem(SESSION_KEY);
+        else localStorage.removeItem(SESSION_KEY);
       }
     } catch (err) {
       console.warn("Failed to restore session from localStorage:", err);
       localStorage.removeItem(SESSION_KEY);
     }
     setLoading(false);
-  }, []);
+  }, [pingLastSeen]);
 
   const login = async (
     businessCode: string,
@@ -302,10 +225,8 @@ useEffect(() => {
       return null;
     };
 
-    // ── Offline path (definite) ──────────────────────────────────────────
     if (!navigator.onLine) return tryOffline();
 
-    // ── Online path (with offline fallback on network failure) ───────────
     try {
       const { data, error } = await supabase.rpc("pos_login", {
         p_business_code: businessCode.trim().toUpperCase(),
@@ -314,12 +235,9 @@ useEffect(() => {
       });
 
       if (error) {
-        // Supabase returned an error — if we're now offline (race condition
-        // where connection dropped mid-request), fall back to cached auth.
         if (!navigator.onLine) return tryOffline();
         return error.message;
       }
-      // RPC ran but auth logic rejected the credentials
       if (data?.error) return data.error;
 
       const session: ShopSession = {
@@ -330,71 +248,51 @@ useEffect(() => {
         owner_id:  data.owner_id,
       };
 
-      // Establish a real Supabase Auth session so RLS policies using auth.uid() are satisfied.
-// If the auth user doesn't exist yet OR was provisioned with the wrong UUID,
-// repair it now (delete + recreate with id = shop_id).
-const shopEmail = `${shopCode.trim().toLowerCase()}@${businessCode.trim().toLowerCase()}.pos`;
+      // A real Supabase session is needed so RLS (auth.uid() = shop.id) passes
+      const shopEmail = `${shopCode.trim().toLowerCase()}@${businessCode.trim().toLowerCase()}.pos`;
 
-/** Ensure we have a valid Supabase Auth session whose auth.uid() === shop.id.
- *  Returns null on success, or { message } on unrecoverable failure. */
-const ensureShopAuth = async (): Promise<{ message: string } | null> => {
-  // ── Attempt 1: sign in ──
-  const { error: signInErr } = await supabase.auth.signInWithPassword({
-    email:    shopEmail,
-    password: password.trim(),
-  });
+      const ensureShopAuth = async (): Promise<{ message: string } | null> => {
+        const { error: signInErr } = await supabase.auth.signInWithPassword({
+          email: shopEmail,
+          password: password.trim(),
+        });
 
-  if (!signInErr) {
-    // Sign-in worked — but is the UUID right?
-    const { data: { user } } = await supabase.auth.getUser();
-    if (user?.id === session.id) return null;   // ✅ perfect, done
+        if (!signInErr) {
+          const { data: { user } } = await supabase.auth.getUser();
+          if (user?.id === session.id) return null;
+          console.warn("[ShopAuth] UUID mismatch. Got:", user?.id, "Expected:", session.id);
+          await supabase.auth.signOut();
+        } else {
+          console.warn("[ShopAuth] Sign-in failed, will provision:", signInErr.message);
+        }
 
-    // ❌ Wrong UUID — this is the provisioning bug. Sign out so
-    //    pos-provision-auth can rebuild the user with the correct id.
-    console.warn(
-      "[ShopAuth] UUID mismatch — self-healing. Got:",
-      user?.id, "Expected:", session.id,
-    );
-    await supabase.auth.signOut();
-  } else {
-    console.warn("[ShopAuth] Sign-in failed, will provision:", signInErr.message);
-  }
+        const { data: provData } = await supabase.functions.invoke("pos-provision-auth", {
+          body: {
+            business_code: businessCode.trim(),
+            shop_code:     shopCode.trim(),
+            password:      password.trim(),
+          },
+        });
+        if (!provData?.success) return { message: provData?.error ?? "Auth provisioning failed" };
 
-  // ── Provision (or repair) the auth user ──
-  // pos-provision-auth already handles the "delete wrong-email user, create
-  // new user with id = shop_id" case internally.
-  const { data: provData } = await supabase.functions.invoke("pos-provision-auth", {
-    body: {
-      business_code: businessCode.trim(),
-      shop_code:     shopCode.trim(),
-      password:      password.trim(),
-    },
-  });
+        const { error: retryErr } = await supabase.auth.signInWithPassword({
+          email: shopEmail,
+          password: password.trim(),
+        });
+        if (retryErr) return { message: retryErr.message };
 
-  if (!provData?.success) {
-    return { message: provData?.error ?? "Auth provisioning failed" };
-  }
+        const { data: { user: finalUser } } = await supabase.auth.getUser();
+        if (!finalUser || finalUser.id !== session.id) {
+          return { message: "Auth user still has wrong UUID after provisioning" };
+        }
+        return null;
+      };
 
-  // ── Attempt 2: sign in again ──
-  const { error: retryErr } = await supabase.auth.signInWithPassword({
-    email:    shopEmail,
-    password: password.trim(),
-  });
-  if (retryErr) return { message: retryErr.message };
+      const authErr = await ensureShopAuth();
+      // No session means no entry while online
+      if (authErr) return navigator.onLine ? authErr.message : tryOffline();
 
-  // ── Final verification — did the UUID stick? ──
-  const { data: { user: finalUser } } = await supabase.auth.getUser();
-  if (!finalUser || finalUser.id !== session.id) {
-    return { message: "Auth user still has wrong UUID after provisioning" };
-  }
-  return null;
-};
-
-const authErr = await ensureShopAuth();
-
-      // Persist whether the Supabase Auth sign-in succeeded so other pages can
-      // show a targeted warning without having to re-attempt a network call.
-      const fullSession = { ...session, authProvisioned: !authErr };
+      const fullSession = { ...session, authProvisioned: true };
       localStorage.setItem(SESSION_KEY, JSON.stringify(fullSession));
       await cachePosOfflineAuth(businessCode.trim(), shopCode.trim(), password.trim(), fullSession);
       touchActivity();
@@ -403,9 +301,6 @@ const authErr = await ensureShopAuth();
       pingLastSeen(session.id);
       return null;
     } catch {
-      // Network request threw entirely (fetch failed, no response).
-      // Always try offline auth — if the user has cached credentials it works,
-      // otherwise they see the "no offline data" guidance.
       return tryOffline();
     }
   };

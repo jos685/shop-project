@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState, useCallback, useRef } from "react";
 import { getQueue, getMiscQueue, syncAll } from "../lib/offlineQueue";
+import { supabase } from "../lib/supabase";
 
 const totalPending = () => getQueue().length + getMiscQueue().length;
 
@@ -43,17 +44,32 @@ export function NetworkProvider({ children }: { children: React.ReactNode }) {
   const runSync = useCallback(async () => {
     if (syncing.current || totalPending() === 0) return;
     syncing.current = true;
-    const { synced, failed } = await syncAll();
-    syncing.current = false;
-    refreshPendingCount();
-    if (synced > 0 && failed === 0) {
-      addToast(`${synced} queued item${synced > 1 ? "s" : ""} synced successfully.`, "synced");
-    } else if (synced > 0) {
-      addToast(`${synced} synced · ${failed} failed, will retry.`, "sync_error");
-    } else if (failed > 0) {
-      addToast(`${failed} item${failed > 1 ? "s" : ""} failed to sync — will retry on reconnect.`, "sync_error");
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (!data.session) return; // keep the queue for later
+
+      // Only this shop's items. The auth user id equals the shop id.
+      const { synced, failed } = await syncAll(data.session.user.id);
+      if (synced > 0 && failed === 0) {
+        addToast(`${synced} queued item${synced > 1 ? "s" : ""} synced successfully.`, "synced");
+      } else if (synced > 0) {
+        addToast(`${synced} synced · ${failed} failed, will retry.`, "sync_error");
+      } else if (failed > 0) {
+        addToast(`${failed} item${failed > 1 ? "s" : ""} failed to sync — will retry on reconnect.`, "sync_error");
+      }
+    } finally {
+      syncing.current = false;
+      refreshPendingCount();
     }
   }, [addToast, refreshPendingCount]);
+
+  useEffect(() => {
+  const { data: { subscription } } = supabase.auth.onAuthStateChange((event) => {
+    if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED") setTimeout(runSync, 0);
+  });
+  return () => subscription.unsubscribe();
+}, [runSync]);
+
 
   // Sync on mount if already online with pending items (handles page reload / tab switch)
   useEffect(() => {
