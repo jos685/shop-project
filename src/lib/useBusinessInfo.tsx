@@ -5,9 +5,15 @@ export interface BusinessInfo {
   businessName: string;
   phone: string;
   logoUrl: string | null;
+  vatEnabled: boolean;
+  vatRate: number;
+  kraPin: string;
 }
 
-const EMPTY: BusinessInfo = { businessName: "", phone: "", logoUrl: null };
+const EMPTY: BusinessInfo = {
+  businessName: "", phone: "", logoUrl: null,
+  vatEnabled: false, vatRate: 0, kraPin: "",
+};
 
 /**
  * Owner's public business info. Shows the cached copy first (works offline),
@@ -43,7 +49,7 @@ export function useBusinessInfo(shop: { id: string; owner_id: string; name?: str
       try {
         const { data, error } = await supabase
           .from("profiles")
-          .select("business_name, phone, logo_url")
+          .select("business_name, phone, logo_url, vat_enabled, vat_rate, kra_pin")
           .eq("id", shop.owner_id)
           .single();
 
@@ -53,6 +59,9 @@ export function useBusinessInfo(shop: { id: string; owner_id: string; name?: str
           businessName: (data.business_name as string) || shop.name || "",
           phone:        (data.phone as string) || "",
           logoUrl:      (data.logo_url as string) || null,
+          vatEnabled:   !!data.vat_enabled,
+          vatRate:      Number(data.vat_rate) || 0,
+          kraPin:       (data.kra_pin as string) || "",
         };
         setInfo(fresh);
         try { localStorage.setItem(cacheKey, JSON.stringify(fresh)); } catch {}

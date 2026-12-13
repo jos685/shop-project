@@ -1,6 +1,7 @@
 // supabase/functions/send-receipt/index.ts
 // @ts-nocheck — Deno runtime, not Node. VS Code can't resolve deno.land URLs.
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -40,6 +41,26 @@ function gsmSafe(s: string): string {
 }
 
 const money = (n: unknown) => `KSh ${Number(n ?? 0).toLocaleString("en-KE")}`;
+
+// VAT settings of the business behind the signed-in shop or owner
+async function vatSettings(req: Request) {
+  try {
+    const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    const token = req.headers.get("Authorization")?.replace("Bearer ", "") ?? "";
+    const { data: { user } } = await db.auth.getUser(token);
+    if (!user) return null;
+    const { data: shop } = await db.from("shops").select("owner_id").eq("id", user.id).maybeSingle();
+    const { data } = await db.from("profiles")
+      .select("vat_enabled, vat_rate, kra_pin")
+      .eq("id", shop?.owner_id ?? user.id)
+      .maybeSingle();
+    return data?.vat_enabled && Number(data.vat_rate) > 0
+      ? { rate: Number(data.vat_rate), pin: data.kra_pin as string | null }
+      : null;
+  } catch {
+    return null; // never block the SMS over VAT
+  }
+}
 
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
@@ -96,6 +117,14 @@ serve(async (req) => {
     else if (location)             footer.push(`We are located at ${location}.`);
     else if (contact_phone)        footer.push(`You can contact us via ${contact_phone}.`);
 
+    const vat = await vatSettings(req);
+    const vatLines: string[] = [];
+    if (vat) {
+      const amount = Number(total_amount ?? 0) * vat.rate / (100 + vat.rate);
+      vatLines.push(`Incl. VAT ${vat.rate}%: ${money(Math.round(amount * 100) / 100)}`);
+      if (vat.pin) vatLines.push(`KRA PIN: ${vat.pin}`);
+    }
+
     let lines: string[];
 
     if (isPayment) {
@@ -131,6 +160,7 @@ serve(async (req) => {
         DIV,
         ...(Number(discount_total) > 0 ? [`You saved: ${money(discount_total)}`] : []),
         `Total: ${money(total_amount)}`,
+        ...vatLines,
         ...(paidNow > 0 ? [`${isStatement ? "Paid so far" : "Paid now"}: ${money(paidNow)}`] : []),
         `Balance to pay: ${money(balance)}`,
         ...(!isStatement && agent_name ? [`Served by: ${agent_name}`] : []),
@@ -155,6 +185,7 @@ serve(async (req) => {
         DIV,
         ...(Number(discount_total) > 0 ? [`You saved: ${money(discount_total)}`] : []),
         `Total: ${money(total_amount)}`,
+        ...vatLines,
         `Payment: ${paymentLine}`,
         ...(agent_name ? [`Served by: ${agent_name}`] : []),
         `Date: ${dateStr}`,

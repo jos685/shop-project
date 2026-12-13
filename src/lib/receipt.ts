@@ -8,6 +8,7 @@
 import type { CartItem } from "../types/pos";
 import { cartItemName } from "../types/pos";
 import type { BusinessInfo } from "./useBusinessInfo";
+import { vatBreakdown } from "./vat";
 
 // ─────────────────────────────────────────────────────────────────────
 // Types
@@ -270,6 +271,22 @@ function totalsRows(d: ReceiptData): TotalRow[] {
   return rows;
 }
 
+/** VAT lines under the total. Empty when the business has VAT off. */
+function vatRows(d: ReceiptData, biz: ReceiptBiz): { label: string; value: string }[] {
+  const rate = biz.vatEnabled ? biz.vatRate : 0;
+  if (!(rate > 0)) return [];
+  const { vat, taxable } = vatBreakdown(d.total, rate);
+  const money = (n: number) =>
+    `KSh ${n.toLocaleString("en-KE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return [
+    { label: "Excl. VAT", value: money(taxable) },
+    { label: `VAT (${rate}%)`, value: money(vat) },
+  ];
+}
+
+const kraPinLine = (biz: ReceiptBiz) =>
+  biz.vatEnabled && biz.kraPin ? `KRA PIN: ${biz.kraPin}` : "";
+
 interface PayRow { label: string; value: string; warn?: boolean }
 
 function payRows(d: ReceiptData): PayRow[] {
@@ -369,6 +386,7 @@ export function receiptBodyHtml(d: ReceiptData, biz: ReceiptBiz, logoSrc: string
     ${p.tagline ? `<div class="rc-tag">${esc(p.tagline)}</div>` : ""}
     ${biz.location ? `<div class="rc-addr">${esc(biz.location)}</div>` : ""}
     ${biz.phone ? `<div class="rc-phone">${esc(biz.phone)}</div>` : ""}
+    ${kraPinLine(biz) ? `<div class="rc-tag">${esc(kraPinLine(biz))}</div>` : ""}
   </div>
 
   <div class="rc-div"></div>
@@ -381,6 +399,7 @@ export function receiptBodyHtml(d: ReceiptData, biz: ReceiptBiz, logoSrc: string
   <div class="rc-tot">
     ${totals}
     <div class="rc-total"><span class="l">Total</span><span class="v">${ksh(d.total)}</span></div>
+    ${vatRows(d, biz).map(r => `<div class="rc-sub"><span>${esc(r.label)}</span><span>${r.value}</span></div>`).join("")}
   </div>
   ${credit}
 
@@ -422,6 +441,7 @@ export function receiptToText(d: ReceiptData, biz: ReceiptBiz): string {
   if (p.tagline) out.push(p.tagline);
   if (biz.location) out.push(biz.location);
   if (biz.phone) out.push(biz.phone);
+  if (kraPinLine(biz)) out.push(kraPinLine(biz));
   out.push("");
   out.push(`Receipt: ${d.ref}`);
   out.push(`Date: ${d.timestamp}`);
@@ -434,6 +454,7 @@ export function receiptToText(d: ReceiptData, biz: ReceiptBiz): string {
 
   for (const r of totalsRows(d)) out.push(`${r.label}: ${r.negative ? "-" : ""}${ksh(r.value)}`);
   out.push(`*Total: ${ksh(d.total)}*`);
+  for (const r of vatRows(d, biz)) out.push(`${r.label}: ${r.value}`);
   if (d.isCredit) {
     out.push(`Paid upfront: ${ksh(d.amountPaid)}`);
     out.push(`*Balance owed: ${d.balanceOwed <= 0 ? "Paid ✓" : ksh(d.balanceOwed)}*`);
@@ -553,6 +574,7 @@ export async function receiptToPdf(
   if (p.tagline)        centered(p.tagline, 9, "normal", muted, 4.5);
   if (biz.location)     centered(biz.location, 9, "bold", dark, 4.5);
   if (biz.phone)        { y += 1; centered(biz.phone, 10, "bold", dark, 5); }
+  if (kraPinLine(biz))  centered(kraPinLine(biz), 9, "normal", muted, 4.5);
   rule();
 
   // ── Meta ──
@@ -611,7 +633,9 @@ export async function receiptToPdf(
   doc.setFontSize(14);
   doc.setTextColor(accent[0], accent[1], accent[2]);
   doc.text(ksh(d.total), PAGE_W - M, y, { align: "right" });
-  y += 10;
+  y += 7;
+  for (const r of vatRows(d, biz)) row(r.label, r.value);
+  y += 3;
 
   // ── Credit box ──
   if (d.isCredit) {

@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 
-const IDLE_LIMIT_MS = 10 * 60 * 1000;
+const IDLE_LIMIT_MS = 8 * 60 * 1000;
 const KEY = "pos_last_activity";
 const EVENTS = ["pointerdown", "pointermove", "keydown", "touchstart", "scroll"];
 
