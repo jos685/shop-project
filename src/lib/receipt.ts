@@ -344,7 +344,7 @@ export const RECEIPT_CSS = `
 .rc-credit .t { margin-bottom: 6px; font-size: 12px; font-weight: 800; }
 .rc-credit .r { display: flex; justify-content: space-between; margin-bottom: 3px; font-variant-numeric: tabular-nums; }
 .rc-credit .r.bal { font-weight: 800; }
-.rc-foot { text-align: center; font-size: 12px; color: #64748b; line-height: 1.55; }
+.rc-foot { text-align: center; font-size: 12px; color: #090a0a; line-height: 1.55; }
 .rc-foot strong { color: #0f172a; }
 .rc-note { margin-top: 6px; font-size: 11px; color: #94a3b8; line-height: 1.4; padding: 0 10px; }
 .rc-loc { margin-top: 8px; color: #334155; }

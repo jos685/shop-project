@@ -12,7 +12,8 @@ import { stockQueryOptions, staticQueryOptions } from "../lib/posQueries";
 import {
   BarChart2, ClipboardList, History, PlusCircle, PackagePlus,
   Send, RotateCcw, Pencil,  Store, ShoppingCart,
-  AlertTriangle, Trash2,
+  AlertTriangle, Trash2, Package, Users, Lock,
+  ArrowUpDown, ShieldCheck, Phone, BellRing, Search, Clock, WifiOff
 } from "lucide-react";
 import { hasPosPin, clearPosPin } from "../lib/posPinAuth";
 import PosPinSetupModal from "../components/PosPinSetupModal";
@@ -337,6 +338,31 @@ const getExpiryInfo = (dateStr: string | null | undefined) => {
   return { label: `${days}d left`, color: "#34d399", bg: "rgba(52,211,153,0.08)", border: "rgba(52,211,153,0.25)" };
 };
 
+const LOW_STOCK_UNITS = 5;   // low if this many units or fewer remain
+const LOW_STOCK_PCT   = 20;  // ...or 20% or less of the allocation remains
+
+type StockStatus = "out" | "low" | "ok";
+
+const getStockMeta = (item: { allocated: number; remaining: number }) => {
+  const allocated = Number(item.allocated) || 0;
+  const remaining = Number(item.remaining) || 0;
+  const pct = allocated > 0 ? Math.round((remaining / allocated) * 100) : 0;
+  const status: StockStatus =
+    remaining <= 0 ? "out"
+    : remaining <= LOW_STOCK_UNITS || pct <= LOW_STOCK_PCT ? "low"
+    : "ok";
+  return { allocated, remaining, pct, sold: Math.max(0, allocated - remaining), status };
+};
+
+const STATUS_UI: Record<StockStatus, { label: string; color: string; bg: string }> = {
+  out: { label: "Out of stock", color: "#dc2626", bg: "rgba(220,38,38,0.10)" },
+  low: { label: "Low stock",    color: "#d97706", bg: "rgba(217,119,6,0.12)" },
+  ok:  { label: "In stock",     color: "#059669", bg: "rgba(5,150,105,0.10)" },
+};
+
+const STOCK_COLS_WIDE    = "minmax(0,1fr) 110px 80px 90px 80px 150px";
+const STOCK_COLS_COMPACT = "minmax(0,1fr) 84px 64px 72px 60px 120px";
+
 export default function PosShopInfo() {
   const { shop } = useShopAuth();
   const { theme, isDark } = useTheme();
@@ -345,7 +371,7 @@ export default function PosShopInfo() {
   const width = useWindowWidth();
   const isMobile = width < 640;
   const isWide   = width >= 1024; 
-
+  const stockCols = isWide ? STOCK_COLS_WIDE : STOCK_COLS_COMPACT;
 
 
   // ── Per-product tab: breakdown (transactions) | log (activity) ──
@@ -395,6 +421,52 @@ useEffect(() => {
   };
 
   const [stockSearch, setStockSearch] = useState("");
+  const [stockSort, setStockSort] = useState<"name" | "low" | "expiry">("name");
+  const [restockRequested, setRestockRequested] = useState<Record<string, boolean>>({});
+  const [stockFilter, setStockFilter] = useState<"all" | "low" | "out">("all");
+  const [restockSending, setRestockSending] = useState<Record<string, boolean>>({});
+  const [restockError, setRestockError] = useState<string | null>(null);
+
+
+  const handleRequestRestock = async (
+  e: React.MouseEvent,
+  item: StockItem,
+) => {
+  e.stopPropagation();
+  if (!isOnline || !shop?.owner_id) return;
+
+  const productId = item.product.id;
+  if (restockRequested[productId] || restockSending[productId]) return;
+
+  const m = getStockMeta(item);
+  const message =
+    m.status === "out"
+      ? `Out of stock. Urgent restock needed for ${item.product.name}.`
+      : `Low stock: only ${m.remaining} ${item.product.unit} left of ${m.allocated} allocated.`;
+
+  setRestockSending(prev => ({ ...prev, [productId]: true }));
+
+  const { error } = await supabase.rpc("insert_shop_request", {
+    p_owner_id:     shop.owner_id,
+    p_shop_id:      shop.id,
+    p_type:         "stock_request",
+    p_product_id:   productId,
+    p_product_name: item.product.name,
+    p_quantity:     Math.max(1, m.allocated - m.remaining), // restock back to the original allocation
+    p_message:       message,
+  });
+
+  setRestockSending(prev => ({ ...prev, [productId]: false }));
+
+  if (error) {
+    console.error("Restock request failed:", error);
+    setRestockError(`Couldn't send request: ${error.message}`);
+    return;
+  }
+
+  setRestockError(null);
+  setRestockRequested(prev => ({ ...prev, [productId]: true }));
+};
   const [stockPage, setStockPage] = useState(1);
   const STOCK_PAGE_SIZE = 20;
 
@@ -543,14 +615,35 @@ const agents: ShopAgent[] = (staticQ.data?.agents ?? []).map((a: any) => ({
 }));
 const expiryTracking = !!staticQ.data?.expiryTracking;
 const loading = stockQ.isPending;
-const isOfflineData = !navigator.onLine;
 
 const fetchInfo = () => {
   qc.invalidateQueries({ queryKey: ["pos-stock"] });
   qc.invalidateQueries({ queryKey: ["pos-static"] });
 };
 
-useEffect(() => { setStockPage(1); }, [stockSearch]);
+const lowCount = stock.filter(s => getStockMeta(s).status === "low").length;
+const outCount = stock.filter(s => getStockMeta(s).status === "out").length;
+
+const filteredStock = stock
+  .filter(item => {
+    if (stockFilter !== "all" && getStockMeta(item).status !== stockFilter) return false;
+    const q = stockSearch.trim().toLowerCase();
+    if (!q) return true;
+    return item.product.name.toLowerCase().includes(q) || item.product.sku.toLowerCase().includes(q);
+  })
+  .sort((a, b) => {
+    if (stockSort === "low") {
+      const rank = { out: 0, low: 1, ok: 2 };
+      const ma = getStockMeta(a), mb = getStockMeta(b);
+      return rank[ma.status] - rank[mb.status] || ma.pct - mb.pct || ma.remaining - mb.remaining;
+    }
+    if (stockSort === "expiry" && expiryTracking) {
+      const dA = a.product.expiry_date ? new Date(a.product.expiry_date).getTime() : Infinity;
+      const dB = b.product.expiry_date ? new Date(b.product.expiry_date).getTime() : Infinity;
+      return dA - dB;
+    }
+    return a.product.name.localeCompare(b.product.name);
+  });
 
 
   const loadProductTx = useCallback(async (productId: string) => {
@@ -1081,17 +1174,26 @@ const handleShareInvoice = async () => {
     setInvoiceSharing(false);
   }
 };
-const filteredStock = stock
-  .filter(item => {
-    const q = stockSearch.trim().toLowerCase();
-    if (!q) return true;
-    return item.product.name.toLowerCase().includes(q) || item.product.sku.toLowerCase().includes(q);
-  })
-  .sort((a, b) => a.product.name.localeCompare(b.product.name));
+  
 
 const stockTotal   = filteredStock.length;
 const serverPaging = true;   // keeps the existing pagination UI below working
 const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stockPage * STOCK_PAGE_SIZE);
+
+useEffect(() => { setStockPage(1); }, [stockSearch, stockFilter, stockSort]);
+
+useEffect(() => {
+  if (!shop) return;
+  supabase.rpc("get_shop_requests", { p_shop_id: shop.id }).then(({ data }) => {
+    const pending: Record<string, boolean> = {};
+    for (const r of data ?? []) {
+      if (r.type === "stock_request" && r.status === "pending" && r.product_id) {
+        pending[r.product_id] = true;
+      }
+    }
+    setRestockRequested(prev => ({ ...prev, ...pending }));
+  });
+}, [shop]);
 
   return (
    <div style={{ minHeight: "100vh", background: theme.bg.base, color: theme.text.primary, fontFamily: theme.font.body }}>
@@ -1101,12 +1203,10 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
         @keyframes fadeUp { from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)} }
         @keyframes fadeIn { from{opacity:0} to{opacity:1} }
         @keyframes zoomIn { from{opacity:0;transform:scale(0.92)} to{opacity:1;transform:scale(1)} }
-        .thumb { transition: transform 0.15s ease, border-color 0.15s ease; }
-        .thumb-clickable:hover { transform: scale(1.08); border-color: rgba(6,182,212,0.55) !important; }
+        
         @keyframes spin   { to{transform:rotate(360deg)} }
         .section    { animation: fadeUp 0.3s ease both; }
-        .stock-row  { transition: background 0.1s; }
-        .stock-row:hover { background: rgba(255,255,255,0.02) !important; }
+        
         ${theme.kiCss}
       `}</style>
 
@@ -1162,6 +1262,8 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
 
     <button
       onClick={() => fetchInfo()}
+      disabled={!isOnline}
+      title={isOnline ? undefined : "Go online to refresh"}
       style={{
         background: "rgba(6,182,212,0.08)",
         border: "1px solid rgba(6,182,212,0.2)",
@@ -1170,28 +1272,112 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
         color: theme.accent.cyan,
         fontFamily: theme.font.mono,
         fontSize: isMobile ? 11 : 12,
-        cursor: "pointer",
+        cursor: isOnline ? "pointer" : "not-allowed",
+        opacity: isOnline ? 1 : 0.45,
         whiteSpace: "nowrap",
       }}
     >
       ↺ {isMobile ? "" : "Refresh"}
-    </button>
+</button>
   </div>
 </div>
 
 
       {/* ── Tab bar ── */}
-      <div style={{ display: "flex", borderBottom: `1px solid ${theme.border.default}`, padding: "0 16px", overflowX: "auto" }}>
+       {/* ── Tab bar ── */}
+      <div
+        role="tablist"
+        aria-label="Shop info sections"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: isMobile ? 6 : 12, // 👈 Increased gap
+          paddingLeft:  isMobile ? 16 : 40,
+          paddingRight: isMobile ? 16 : 40,
+          paddingTop:   isMobile ? 8  : 12,
+          paddingBottom: isMobile ? 8 : 12,
+          borderBottom: `1px solid ${theme.border.default}`,
+          background: isDark ? "rgba(255,255,255,0.02)" : "rgba(0,0,0,0.02)",
+          overflowX: "auto",
+        }}
+      >
         {([
-          { key: "stock",  label: `📦 Stock (${stock.length})`  },
-          { key: "agents", label: `👤 Agents (${agents.length})` },
-          { key: "pin",    label: `🔐 Quick PIN` },
-        ] as const).map(t => (
-          <button key={t.key} onClick={() => setTab(t.key)}
-            style={{ padding: "14px 18px", border: "none", borderBottom: `2px solid ${tab === t.key ? theme.accent.cyan : "transparent"}`, background: "transparent", color: tab === t.key ? theme.accent.cyan : theme.text.muted, fontFamily: theme.font.mono, fontSize: 12, cursor: "pointer", fontWeight: tab === t.key ? 600 : 400, whiteSpace: "nowrap" }}>
-            {t.label}
-          </button>
-        ))}
+          { key: "stock",  label: "Stock",     shortLabel: "Stock",  Icon: Package, count: stock.length  as number | null },
+          { key: "agents", label: "Agents",    shortLabel: "Agents", Icon: Users,   count: agents.length as number | null },
+          { key: "pin",    label: "Quick PIN", shortLabel: "PIN",    Icon: Lock,    count: null                           },
+        ] as const).map(t => {
+          const active = tab === t.key;
+          return (
+            <button
+              key={t.key}
+              role="tab"
+              aria-selected={active}
+              onClick={() => setTab(t.key)}
+              style={{
+                flex: isMobile ? "1 1 0" : "0 0 auto",
+                minWidth: 0,
+                padding: isMobile ? "9px 12px" : "10px 24px", // 👈 More padding on desktop
+                border: `1px solid ${active ? "rgba(6,182,212,0.35)" : "transparent"}`, // 👈 Active border
+                borderRadius: 10,
+                background: active
+                  ? (isDark ? "rgba(6,182,212,0.15)" : "rgba(6,182,212,0.1)")
+                  : "transparent",
+                color: active ? theme.accent.cyan : theme.text.secondary,
+                fontFamily: theme.font.mono,
+                fontSize: isMobile ? 12 : 14, // 👈 Increased text size
+                fontWeight: active ? 700 : 600,
+                cursor: "pointer",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: isMobile ? 6 : 8,
+                whiteSpace: "nowrap",
+                transition: "all 0.2s ease",
+              }}
+              onMouseEnter={e => {
+                if (!active) {
+                  (e.currentTarget as HTMLElement).style.background =
+                    isDark ? "rgba(6,182,212,0.08)" : "rgba(6,182,212,0.05)";
+                  (e.currentTarget as HTMLElement).style.color = theme.accent.cyan;
+                  (e.currentTarget as HTMLElement).style.borderColor = "rgba(6,182,212,0.2)";
+                }
+              }}
+              onMouseLeave={e => {
+                if (!active) {
+                  (e.currentTarget as HTMLElement).style.background = "transparent";
+                  (e.currentTarget as HTMLElement).style.color = theme.text.secondary;
+                  (e.currentTarget as HTMLElement).style.borderColor = "transparent";
+                }
+              }}
+            >
+              <t.Icon size={isMobile ? 14 : 16} strokeWidth={2.5} style={{ flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                {isMobile ? t.shortLabel : t.label}
+              </span>
+              {t.count !== null && t.count > 0 && (
+                <span
+                  style={{
+                    fontSize: isMobile ? 10 : 11, // 👈 Badge size
+                    fontWeight: 700,
+                    fontFamily: theme.font.mono,
+                    padding: isMobile ? "2px 6px" : "2px 8px",
+                    borderRadius: 99,
+                    minWidth: isMobile ? 18 : 22,
+                    textAlign: "center",
+                    background: active
+                      ? (isDark ? "rgba(6,182,212,0.25)" : "rgba(6,182,212,0.18)")
+                      : (isDark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.06)"),
+                    color: active ? theme.accent.cyan : theme.text.muted,
+                    flexShrink: 0,
+                    lineHeight: 1.4,
+                  }}
+                >
+                  {t.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       <div style={{ padding: isMobile ? "16px 16px 90px" : "24px 40px 90px" }}>
@@ -1203,28 +1389,84 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
         ) : (
           <>
             {/* ══ STOCK TAB ══ */}
+          
             {tab === "stock" && (
               <div className="section">
-                {/* Offline data banner */}
-                {(isOfflineData || !isOnline) && stock.length > 0 && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, background: "rgba(251,191,36,0.07)", border: "1px solid rgba(251,191,36,0.25)", borderRadius: 12, padding: "10px 14px", marginBottom: 16 }}>
-                    <span style={{ fontSize: 15 }}>📵</span>
-                    <span style={{ fontSize: 12, fontFamily: theme.font.mono, color: "#fbbf24" }}>
-                      Showing cached stock — data from last online session. Numbers reflect offline sales not yet synced.
-                    </span>
+                {!isOnline && (
+                  <div style={{
+                    display: "flex", alignItems: "center", gap: 8, marginBottom: 16,
+                    padding: "10px 14px", borderRadius: 10,
+                    background: "rgba(217,119,6,0.10)", border: "1px solid rgba(217,119,6,0.3)",
+                    color: "#d97706", fontSize: 12, fontWeight: 600,
+                  }}>
+                    <WifiOff size={14} />
+                    You're offline. Showing the last saved stock, so figures may be out of date.
                   </div>
                 )}
-                {!isOnline && stock.length === 0 && (
-                  <div style={{ textAlign: "center", padding: "60px 20px", background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 16, marginBottom: 24 }}>
-                    <div style={{ fontSize: 40, opacity: 0.3, marginBottom: 12 }}>📵</div>
-                    <div style={{ color: theme.text.muted, fontSize: 14, fontFamily: theme.font.mono }}>No cached stock data available</div>
-                    <div style={{ color: theme.text.muted, fontSize: 12, fontFamily: theme.font.mono, marginTop: 6, opacity: 0.6 }}>Connect to the internet to load stock information</div>
+
+                {restockError && (
+                  <div style={{
+                    display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 16,
+                    padding: "10px 14px", borderRadius: 10,
+                    background: "rgba(220,38,38,0.08)", border: "1px solid rgba(220,38,38,0.25)",
+                    color: "#dc2626", fontSize: 12, fontWeight: 600,
+                  }}>
+                    <span>⚠ {restockError}</span>
+                    <button onClick={() => setRestockError(null)} style={{ background: "none", border: "none", color: "inherit", cursor: "pointer" }}>✕</button>
+                  </div>
+                )}
+
+                {/* ── NEW: Summary & Sorting Bar ── */}
+                {stock.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: isMobile ? "column" : "row", alignItems: isMobile ? "stretch" : "center", justifyContent: "space-between", gap: 16, marginBottom: 16 }}>
+                    
+                    {/* Summary Pills */}
+<div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 4 }}>
+  {([
+    { key: "all", label: "Total Items",  value: stock.length, color: theme.text.primary },
+    { key: "low", label: "Low Stock",    value: lowCount,     color: "#d97706" },
+    { key: "out", label: "Out of Stock", value: outCount,     color: "#dc2626" },
+  ] as const).map(p => {
+    const active = stockFilter === p.key;
+    return (
+      <button
+        key={p.key}
+        type="button"
+        onClick={() => setStockFilter(active && p.key !== "all" ? "all" : p.key)}
+        style={{
+          textAlign: "left", cursor: "pointer", minWidth: 110,
+          background: active ? `${p.color}14` : theme.bg.card,
+          border: `1px solid ${active ? p.color : theme.border.default}`,
+          borderRadius: 10, padding: "10px 16px",
+          display: "flex", flexDirection: "column", gap: 2,
+        }}
+      >
+        <span style={{ fontSize: 11, fontWeight: 600, color: theme.text.muted, letterSpacing: "0.02em" }}>{p.label}</span>
+        <span style={{ fontSize: 20, fontWeight: 700, color: p.color, fontVariantNumeric: "tabular-nums" }}>{p.value}</span>
+      </button>
+    );
+  })}
+</div>
+
+                    {/* Sort Control */}
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted }}><ArrowUpDown size={12} style={{ display: "inline", verticalAlign: "middle" }}/> Sort by:</span>
+                      <select 
+                        value={stockSort} 
+                        onChange={(e) => setStockSort(e.target.value as any)}
+                        style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 8, padding: "6px 10px", color: theme.text.primary, fontFamily: theme.font.mono, fontSize: 12, outline: "none", cursor: "pointer" }}
+                      >
+                        <option value="name">Product Name</option>
+                        <option value="low">Lowest Stock First</option>
+                        {expiryTracking && <option value="expiry">Expiring Soonest</option>}
+                      </select>
+                    </div>
                   </div>
                 )}
 
                   {(stock.length > 0 || stockTotal > 0) && (
                     <div style={{ position: "relative", marginBottom: 16 }}>
-                      <span style={{ position: "absolute", left: 14, top: "50%", transform: "translateY(-50%)", fontSize: 14, opacity: 0.4 }}>🔍</span>
+                      <Search size={15} style={{ position: "absolute", left: 14, top: "50%", transform: "translateY(-50%)", opacity: 0.45 }} />
                       <input
                         type="text"
                         value={stockSearch}
@@ -1257,156 +1499,178 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
                                 {displayStock.length === 0 ? (
                   <div style={{ textAlign: "center", padding: "60px 20px", background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 16 }}>
                     {stockSearch ? (
-                      <>
-                        <div style={{ fontSize: 48, opacity: 0.2, marginBottom: 14 }}>🔍</div>
-                        <div style={{ color: theme.text.muted, fontSize: 14, fontFamily: theme.font.mono }}>No products match "{stockSearch}"</div>
-                      </>
-                    ) : (
-                      <>
-                        <div style={{ fontSize: 48, opacity: 0.2, marginBottom: 14 }}>📦</div>
-                        <div style={{ color: theme.text.muted, fontSize: 14, fontFamily: theme.font.mono }}>No products assigned to this shop yet</div>
-                        <div style={{ color: theme.text.muted, fontSize: 12, fontFamily: theme.font.mono, marginTop: 6, opacity: 0.6 }}>Contact your supervisor to assign stock</div>
-                      </>
-                    )}
+                        <>
+                          <div style={{ fontSize: 48, opacity: 0.2, marginBottom: 14 }}>🔍</div>
+                          <div style={{ color: theme.text.muted, fontSize: 14, fontFamily: theme.font.mono }}>No products match "{stockSearch}"</div>
+                        </>
+                      ) : stockFilter !== "all" ? (
+                        <>
+                          <div style={{ fontSize: 48, opacity: 0.2, marginBottom: 14 }}>✅</div>
+                          <div style={{ color: theme.text.muted, fontSize: 14, fontFamily: theme.font.mono }}>
+                            No {stockFilter === "low" ? "low stock" : "out of stock"} products
+                          </div>
+                          <button
+                            onClick={() => setStockFilter("all")}
+                            style={{ marginTop: 12, background: "none", border: `1px solid ${theme.border.default}`, borderRadius: 8, padding: "6px 14px", color: theme.accent.cyan, fontFamily: theme.font.mono, fontSize: 12, cursor: "pointer" }}
+                          >
+                            Show all
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <div style={{ fontSize: 48, opacity: 0.2, marginBottom: 14 }}>📦</div>
+                          <div style={{ color: theme.text.muted, fontSize: 14, fontFamily: theme.font.mono }}>No products assigned to this shop yet</div>
+                          <div style={{ color: theme.text.muted, fontSize: 12, fontFamily: theme.font.mono, marginTop: 6, opacity: 0.6 }}>Contact your supervisor to assign stock</div>
+                        </>
+                      )}
                   </div>
                 ) : (
                   <div style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 16, overflow: "hidden" }}>
                     {!isMobile && (
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 110px 90px 90px 90px", gap: 12, padding: "12px 20px", borderBottom: `1px solid ${theme.border.default}`, background: "rgba(255,255,255,0.02)" }}>
-                        {["Product", "Unit Price", "Allocated", "Remaining", "Sold"].map(h => (
-                          <div key={h} style={{ fontSize: 9, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.07em" }}>{h}</div>
+                      <div style={{ display: "grid", gridTemplateColumns: stockCols, gap: 12, padding: "12px 20px", borderBottom: `1px solid ${theme.border.default}`, background: "rgba(128,128,128,0.04)" }}>
+                        {["Product", "Unit Price", "Allocated", "Remaining", "Sold", "Status"].map(h => (
+                          <div key={h} style={{ fontSize: 11, fontWeight: 600, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.05em" }}>{h}</div>
                         ))}
                       </div>
                     )}
                     
-                    <div style={{
-                      display: "grid",
-                      gridTemplateColumns: isWide ? "repeat(2, minmax(0, 1fr))" : "1fr",
-                      gap: 12,
-                      padding: 12, // 👈 ADD THIS LINE
-                    }}>
-                      {displayStock.map(item => {
-                        
-                                  const sold = item.allocated - item.remaining;
-                                  const pct  = item.allocated > 0 ? Math.round((item.remaining / item.allocated) * 100) : 0;
-                                  const sc   = item.remaining === 0 ? theme.accent.red : pct <= 20 ? theme.accent.gold : theme.accent.green;
-                                  const isExpanded = expandedId === item.product.id;
-                                  const history    = txHistory[item.product.id];
-                                  const isLoading  = txLoading.has(item.product.id);
+                    <div>
+  {displayStock.map(item => {
+    const m = getStockMeta(item);
+    const ui = STATUS_UI[m.status];
+    const sold = m.sold;      // used by your expanded block
+    const sc = ui.color;      // used by your expanded block
+    const isExpanded = expandedId === item.product.id;
+    const history    = txHistory[item.product.id];
+    const isLoading  = txLoading.has(item.product.id);
+    const exp = expiryTracking ? getExpiryInfo(item.product.expiry_date) : null;
+    const num = { fontFamily: theme.font.mono, fontVariantNumeric: "tabular-nums" as const };
 
-                                        return (
-                                          <div
-                                            key={item.id}
-                                            onClick={() => toggleExpand(item.product.id)}
-                                            style={{
-                                              background: theme.bg.card,
-                                              border: `1px solid ${isExpanded ? theme.accent.cyan : theme.border.default}`,
-                                              borderRadius: 16,
-                                              padding: 16,
-                                              cursor: "pointer",
-                                              transition: "border-color 0.15s ease",
-                                            }}
-                                          >
-                                            {/* ── header row ── */}
-                                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 12 }}>
-                                              <div style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
-                                                <div
-                                                  className={item.product.image_url ? "thumb thumb-clickable" : "thumb"}
-                                                  onClick={e => {
-                                                    e.stopPropagation();          // don't trigger the expand toggle
-                                                    if (item.product.image_url) setLightbox({ url: item.product.image_url, name: item.product.name });
-                                                  }}
-                                                  style={{
-                                                    width: 40, height: 40, borderRadius: 10, overflow: "hidden", flexShrink: 0,
-                                                    background: "rgba(255,255,255,0.05)",
-                                                    border: `1px solid ${theme.border.default}`,
-                                                    display: "flex", alignItems: "center", justifyContent: "center",
-                                                    fontSize: 18, position: "relative",
-                                                    cursor: item.product.image_url ? "zoom-in" : "default",
-                                                  }}
-                                                >
-                                                  <span style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>📦</span>
-                                                  {item.product.image_url && (
-                                                    <img
-                                                      src={item.product.image_url} alt=""
-                                                      style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover" }}
-                                                      onError={e => { (e.currentTarget as HTMLImageElement).style.visibility = "hidden"; }}
-                                                    />
-                                                  )}
-                                                </div>
+    const productCell = (
+      <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+        <div
+          onClick={e => { e.stopPropagation(); if (item.product.image_url) setLightbox({ url: item.product.image_url, name: item.product.name }); }}
+          style={{
+            width: 44, height: 44, borderRadius: 8, overflow: "hidden", flexShrink: 0, position: "relative",
+            background: "rgba(128,128,128,0.08)", border: `1px solid ${theme.border.default}`,
+            display: "flex", alignItems: "center", justifyContent: "center",
+            cursor: item.product.image_url ? "zoom-in" : "default",
+          }}
+        >
+          <Package size={18} style={{ opacity: 0.4 }} />
+          {item.product.image_url && (
+            <img src={item.product.image_url} alt=""
+              style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover" }}
+              onError={e => { (e.currentTarget as HTMLImageElement).style.visibility = "hidden"; }} />
+          )}
+        </div>
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontWeight: 600, fontSize: 14, color: theme.text.primary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {item.product.name}
+            {item.product.attributes && (
+              <span style={{ color: theme.text.muted, fontWeight: 500 }}>
+                {" "}· {[item.product.attributes.Size, item.product.attributes.Color].filter(Boolean).join(" / ")}
+              </span>
+            )}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 3, flexWrap: "wrap" }}>
+            <span style={{ ...num, fontSize: 11, color: theme.text.muted }}>{item.product.sku} · {item.product.unit}</span>
+            {expiryTracking && item.product.batch_label && (
+              <span style={{ fontSize: 10, fontWeight: 600, color: theme.text.secondary, border: `1px solid ${theme.border.default}`, borderRadius: 4, padding: "0 5px" }}>
+                {item.product.batch_label}
+              </span>
+            )}
+            {exp && (
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 10, fontWeight: 600, color: exp.color, background: exp.bg, border: `1px solid ${exp.border}`, borderRadius: 4, padding: "0 6px" }}>
+                <Clock size={10} /> {exp.label}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+    );
 
-                                                  <div style={{ minWidth: 0 }}>
-                                                  <div style={{ fontWeight: 600, fontSize: isMobile ? 14 : 15, marginBottom: 4, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", lineHeight: 1.3 }}>
-                                                    {item.product.name}
+    const statusCell = (
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <span style={{ fontSize: 11, fontWeight: 600, color: ui.color, background: ui.bg, borderRadius: 99, padding: "3px 10px", whiteSpace: "nowrap" }}>
+          {ui.label}
+        </span>
+        {m.status !== "ok" && (
+          restockRequested[item.product.id] ? (
+            <span style={{ fontSize: 11, color: theme.accent.green, fontWeight: 600 }}>✓ Requested</span>
+          ) : (
+            <button
+              disabled={!isOnline || restockSending[item.product.id]}
+              title={isOnline ? undefined : "Go online to request restock"}
+              onClick={e => handleRequestRestock(e, item)}
+              style={{
+                display: "inline-flex", alignItems: "center", gap: 4,
+                background: "transparent", border: `1px solid ${ui.color}66`, color: ui.color,
+                borderRadius: 6, padding: "3px 8px", fontSize: 11, fontWeight: 600,
+                cursor: isOnline && !restockSending[item.product.id] ? "pointer" : "not-allowed",
+                opacity: isOnline ? 1 : 0.45,
+              }}
+            >
+              <BellRing size={11} /> {restockSending[item.product.id] ? "Sending…" : "Restock"}
+            </button>
+          )
+        )}
+      </div>
+    );
 
-                                                    {item.product.attributes && (
-                                                      <span style={{ color: theme.accent.cyan, fontWeight: 600 }}>
-                                                        · {[item.product.attributes.Size, item.product.attributes.Color].filter(Boolean).join(" / ")}
-                                                      </span>
-                                                    )}
+    return (
+      <div
+        key={item.id}
+        onClick={() => toggleExpand(item.product.id)}
+        style={{
+          borderBottom: `1px solid ${theme.border.default}`,
+          borderLeft: `3px solid ${m.status === "ok" ? "transparent" : ui.color}`,
+          background: isExpanded ? "rgba(6,182,212,0.04)" : "transparent",
+          cursor: "pointer", transition: "background 0.15s",
+        }}
+      >
+        {isMobile ? (
+          <div style={{ padding: "14px 16px", display: "flex", flexDirection: "column", gap: 12 }}>
+            {productCell}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
+              {[
+                { l: "Price", v: fmt(item.product.price), c: theme.text.primary },
+                { l: "Allocated", v: String(m.allocated), c: theme.text.primary },
+                { l: "Remaining", v: String(m.remaining), c: ui.color },
+                { l: "Sold", v: String(m.sold), c: theme.text.primary },
+              ].map(s => (
+                <div key={s.l}>
+                  <div style={{ fontSize: 10, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.04em" }}>{s.l}</div>
+                  <div style={{ ...num, fontSize: 13, fontWeight: 700, color: s.c, marginTop: 2 }}>{s.v}</div>
+                </div>
+              ))}
+            </div>
+            {statusCell}
+          </div>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: stockCols, gap: 12, alignItems: "center", padding: "14px 20px" }}>
+            {productCell}
+            <div style={{ ...num, fontSize: 13, color: theme.text.primary }}>{fmt(item.product.price)}</div>
+            <div style={{ ...num, fontSize: 13, color: theme.text.secondary }}>{m.allocated}</div>
+            <div>
+              <div style={{ ...num, fontSize: 15, fontWeight: 700, color: ui.color }}>{m.remaining}</div>
+              <div style={{ background: "rgba(128,128,128,0.18)", borderRadius: 3, height: 3, width: 56, marginTop: 5, overflow: "hidden" }}>
+                <div style={{ width: `${Math.min(100, m.pct)}%`, height: "100%", background: ui.color }} />
+              </div>
+            </div>
+            <div style={{ ...num, fontSize: 13, color: theme.text.secondary }}>{m.sold}</div>
+            {statusCell}
+          </div>
+        )}
 
-                                                    {expiryTracking && item.product.batch_label && (
-                                                      <span style={{ fontSize: 9, fontFamily: theme.font.mono, background: "rgba(6,182,212,0.1)", color: theme.accent.cyan, padding: "1px 5px", borderRadius: 4, border: "1px solid rgba(6,182,212,0.25)", fontWeight: 700 }}>
-                                                        {item.product.batch_label}
-                                                      </span>
-                                                    )}
-                                                  </div>
-                                                  <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                                    <span>{item.product.sku} · {item.product.unit}</span>
-                                                  {expiryTracking && (() => {
-                                                      const exp = getExpiryInfo(item.product.expiry_date);
-                                                      if (!exp) return null;
-                                                      return (
-                                                        <span style={{ 
-                                                          color: exp.color, background: exp.bg, 
-                                                          padding: "1px 6px", borderRadius: 4, 
-                                                          border: `1px solid ${exp.border}`, fontWeight: 700,
-                                                          fontSize: 9, whiteSpace: "nowrap", // 👈 Added whiteSpace and tweaked font size
-                                                          display: "inline-flex", alignItems: "center", gap: 4
-                                                        }}>
-                                                          ⏰ {exp.label}
-                                                        </span>
-                                                      );
-                                                    })()}
-                                                  </div>
-                                                </div>
+                                                          {isExpanded && (
+                                            <div
+                                              style={{ padding: isMobile ? "0 16px 16px" : "0 20px 18px" }}
+                                              onClick={e => e.stopPropagation()}
+                                            >
+                                            <div style={{ marginTop: 14, paddingTop: 14, borderTop: `1px solid ${theme.border.default}` }}>
 
-                                              </div>
-                                              <div style={{ textAlign: "right", flexShrink: 0, marginLeft: 12 }}>
-                                                <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 24, color: sc, lineHeight: 1 }}>{item.remaining}</div>
-                                                <div style={{ fontSize: 9, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 2 }}>{item.product.unit} left</div>
-                                              </div>
-                                            </div>
-
-                                            {/* ── progress ── */}
-                                            <div style={{ background: "rgba(255,255,255,0.07)", borderRadius: 4, height: 3, overflow: "hidden", marginBottom: 12 }}>
-                                              <div style={{ width: `${pct}%`, height: "100%", borderRadius: 4, background: sc, transition: "width 0.8s ease" }} />
-                                            </div>
-
-                                            {/* ── mini stats ── */}
-                                            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-                                              {[
-                                                { label: "Price",     value: fmt(item.product.price), color: theme.accent.gold  },
-                                                { label: "Allocated", value: String(item.allocated),  color: theme.text.primary },
-                                                { label: "Sold",      value: String(sold),            color: theme.accent.green },
-                                              ].map(({ label, value, color }) => (
-                                                <div key={label} style={{ background: "rgba(255,255,255,0.03)", borderRadius: 8, padding: "8px 10px", textAlign: "center" }}>
-                                                  <div style={{ fontSize: 8, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", marginBottom: 3 }}>{label}</div>
-                                                  <div style={{ fontFamily: theme.font.mono, fontWeight: 700, fontSize: 13, color }}>{value}</div>
-                                                </div>
-                                              ))}
-                                            </div>
-
-                                            {item.remaining === 0 && (
-                                              <div style={{ marginTop: 10, background: "rgba(248,113,113,0.08)", border: "1px solid rgba(248,113,113,0.2)", borderRadius: 8, padding: "8px 12px", fontSize: 11, fontFamily: theme.font.mono, color: theme.accent.red, textAlign: "center" }}>
-                                                ⚠ Out of stock — contact supervisor to restock
-                                              </div>
-                                            )}
-
-                                            {isExpanded && (
-                                              <div style={{ marginTop: 14, paddingTop: 14, borderTop: `1px solid ${theme.border.default}` }}>
-
-                                                {/* ── Tab bar ── */}
+                                              {/* ── Tab bar ── */}
                                                 <div style={{
                                                   display: "flex",
                                                   borderBottom: `1px solid ${theme.border.default}`,
@@ -1722,8 +1986,9 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
       ))}
     </div>
   </div>
+  </div>
 )}
-              </div>
+</div>
       );
     })}
   </div>
@@ -1736,7 +2001,7 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
     return (
       <div style={{
         display: "flex", alignItems: "center", justifyContent: "space-between",
-        gap: 10, marginTop: 20, paddingTop: 16, flexWrap: "wrap",
+        gap: 10, marginTop: 0, padding: "14px 20px", flexWrap: "wrap",
         borderTop: `1px solid ${theme.border.default}`,
       }}>
         <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted }}>
@@ -1766,7 +2031,7 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
               </div>
             )}
 
-            {/* ══ AGENTS TAB ══ */}
+                        {/* ══ AGENTS TAB ══ */}
             {tab === "agents" && (
               <div className="section">
                 {agents.length === 0 ? (
@@ -1775,23 +2040,53 @@ const displayStock = filteredStock.slice((stockPage - 1) * STOCK_PAGE_SIZE, stoc
                     <div style={{ color: theme.text.muted, fontSize: 14, fontFamily: theme.font.mono }}>No agents assigned to this shop</div>
                   </div>
                 ) : (
-                  <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(auto-fill, minmax(280px,1fr))", gap: 12 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(auto-fill, minmax(320px,1fr))", gap: 16 }}>
                     {agents.map(sa => {
                       const ag = sa.agent;
                       return (
-                        <div key={sa.id} style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 16, padding: "22px 20px", display: "flex", flexDirection: "column", gap: 16 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-                            <div style={{ width: 52, height: 52, borderRadius: "50%", background: "linear-gradient(135deg,rgba(6,182,212,0.2),rgba(6,182,212,0.08))", border: "2px solid rgba(6,182,212,0.3)", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: theme.font.display, fontWeight: 800, fontSize: 20, color: theme.accent.cyan, flexShrink: 0 }}>
+                        <div key={sa.id} style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 16, padding: "24px", display: "flex", flexDirection: "column", gap: 20, boxShadow: isDark ? "0 4px 20px rgba(0,0,0,0.2)" : "0 4px 20px rgba(0,0,0,0.03)" }}>
+                          
+                          {/* Header Profile */}
+                          <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+                            <div style={{ 
+                              width: 60, height: 60, borderRadius: "50%", 
+                              background: "linear-gradient(135deg,rgba(6,182,212,0.15),rgba(6,182,212,0.05))", 
+                              border: "1.5px solid rgba(6,182,212,0.3)", 
+                              display: "flex", alignItems: "center", justifyContent: "center", 
+                              fontFamily: theme.font.display, fontWeight: 800, fontSize: 22, 
+                              color: theme.accent.cyan, flexShrink: 0 
+                            }}>
                               {ag.avatar || ag.name?.slice(0, 2).toUpperCase() || "?"}
                             </div>
-                            <div style={{ flex: 1 }}>
-                              <div style={{ fontFamily: theme.font.display, fontWeight: 700, fontSize: 17 }}>{ag.name}</div>
-                              <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, marginTop: 2 }}>{ag.agent_id}</div>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 18, color: theme.text.primary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {ag.name}
+                              </div>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+                                <span style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, background: "rgba(255,255,255,0.05)", padding: "2px 6px", borderRadius: 4 }}>
+                                  {ag.agent_id}
+                                </span>
+                                {sa.active && (
+                                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "rgba(52,211,153,0.1)", border: "1px solid rgba(52,211,153,0.2)", borderRadius: 4, padding: "2px 6px", fontSize: 10, fontFamily: theme.font.mono, color: theme.accent.green, fontWeight: 600 }}>
+                                    <ShieldCheck size={10} /> Active
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                            <div style={{ background: "rgba(52,211,153,0.1)", border: "1px solid rgba(52,211,153,0.25)", borderRadius: 20, padding: "4px 10px", fontSize: 10, fontFamily: theme.font.mono, color: "#34d399", fontWeight: 600, flexShrink: 0 }}>Active</div>
                           </div>
-                          <div style={{ fontSize: 11, fontFamily: theme.font.mono, color: theme.text.muted, lineHeight: 1.6, padding: "0 2px" }}>
-                            Agent PIN is hidden for security. Contact your supervisor if you need access.
+
+                          {/* Divider */}
+                          <div style={{ height: 1, background: theme.border.default }} />
+
+                          {/* Footer Info */}
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12, fontFamily: theme.font.mono, color: theme.text.muted }}>
+                             <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                               <Lock size={12} style={{ opacity: 0.5 }} />
+                               PIN Protected
+                             </span>
+                             <span style={{ color: theme.accent.cyan, cursor: "pointer", display: "flex", alignItems: "center", gap: 4, fontWeight: 600 }}>
+                               <Phone size={12} /> Contact
+                             </span>
                           </div>
                         </div>
                       );

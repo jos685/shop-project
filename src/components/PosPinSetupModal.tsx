@@ -88,7 +88,7 @@ const submitPin = async () => {
     await new Promise(resolve => setTimeout(resolve, 50)); // let the spinner paint
     await setupPosPin(shop, pin);
     setSaved(true);
-    later(() => { onSuccess?.(); onClose(); }, 1500);
+    later(() => { onSuccess?.(); onClose(); }, 2500);
   } catch {
     showError("Couldn't save PIN. Sign in with password while online, then retry.", 4000);
   } finally {
