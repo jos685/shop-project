@@ -28,8 +28,11 @@ const CHECK_INTERVAL = 60 * 1000; // presence heartbeat
 const SUPABASE_URL      = import.meta.env.VITE_SUPABASE_URL as string;
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
 
+const isLockError = (e: unknown) =>
+  e instanceof Error && (e.name === "AbortError" || /lock/i.test(e.message));
+
 const isNetworkProblem = (error: unknown) =>
-  !navigator.onLine || isAuthRetryableFetchError(error);
+  !navigator.onLine || isAuthRetryableFetchError(error) || isLockError(error);
 
 export function ShopAuthProvider({ children }: { children: ReactNode }) {
   const [shop, setShop] = useState<ShopSession | null>(null);
@@ -44,22 +47,26 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
     const shopId = shop.id;
 
     const refreshShop = async () => {
-      if (!navigator.onLine) return;
-      const { data, error } = await supabase
-        .from("shops")
-        .select("name, location")
-        .eq("id", shopId)
-        .single();
-      if (error || !data) { console.warn("[ShopAuth] shop refresh failed", error); return; }
+  if (!navigator.onLine) return;
+  try {
+    const { data, error } = await supabase
+      .from("shops")
+      .select("name, location")
+      .eq("id", shopId)
+      .single();
+    if (error || !data) { console.warn("[ShopAuth] shop refresh failed", error); return; }
 
-      setShop(prev => {
-        if (!prev || prev.id !== shopId) return prev;
-        if (prev.name === data.name && prev.location === data.location) return prev;
-        const next = { ...prev, name: data.name, location: data.location };
-        localStorage.setItem(SESSION_KEY, JSON.stringify(next));
-        return next;
-      });
-    };
+    setShop(prev => {
+      if (!prev || prev.id !== shopId) return prev;
+      if (prev.name === data.name && prev.location === data.location) return prev;
+      const next = { ...prev, name: data.name, location: data.location };
+      localStorage.setItem(SESSION_KEY, JSON.stringify(next));
+      return next;
+    });
+  } catch (e) {
+    console.warn("[ShopAuth] shop refresh threw", e);
+  }
+};
 
     const onVisible = () => { if (document.visibilityState === "visible") refreshShop(); };
 
@@ -107,9 +114,22 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
     });
   }, [lockSession]);
 
-  const pingLastSeen = useCallback(async (shopId: string) => {
-    await supabase.rpc("ping_shop_presence", { p_shop_id: shopId });
-  }, []);
+  const shopIdRef = useRef<string | null>(null);
+useEffect(() => { shopIdRef.current = shop?.id ?? null; }, [shop?.id]);
+
+const pingLastSeen = useCallback(async (shopId: string) => {
+  if (!navigator.onLine) return;
+  try { await supabase.rpc("ping_shop_presence", { p_shop_id: shopId }); } catch {}
+}, []);
+
+// heartbeat
+useEffect(() => {
+  const timer = setInterval(() => {
+    const id = shopIdRef.current;
+    if (id) pingLastSeen(id);
+  }, CHECK_INTERVAL);
+  return () => clearInterval(timer);
+}, [pingLastSeen]);
 
   useIdleTimeout(!!shop, lockSession);
 
@@ -152,7 +172,8 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
       } catch {}
     };
 
-    supabase.auth.getSession().then(({ data, error }) => {
+      supabase.auth.getSession()
+    .then(({ data, error }) => {
       if (data.session) {
         setHasAuthSession(true);
         sessionTokenRef.current = data.session.access_token;
@@ -164,6 +185,11 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
       // Offline: let them keep selling. Online with no session: back to login.
       if (isNetworkProblem(error)) setIsOfflineMode(true);
       else lockSession();
+    })
+    .catch(() => {
+      // Lock stolen or aborted. This is transient, so don't log anyone out.
+      // onAuthStateChange will still deliver the real session when it settles.
+      if (localStorage.getItem(SESSION_KEY)) setIsOfflineMode(true);
     });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
@@ -182,18 +208,33 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
     return () => subscription.unsubscribe();
   }, [lockSession]);
 
-  const refreshAuthSession = useCallback(async (): Promise<boolean> => {
-    const { data, error } = await supabase.auth.refreshSession();
-    if (data.session) {
-      setHasAuthSession(true);
-      setIsOfflineMode(false);
-      return true;
+  const refreshingRef = useRef<Promise<boolean> | null>(null);
+
+const refreshAuthSession = useCallback((): Promise<boolean> => {
+  if (refreshingRef.current) return refreshingRef.current;
+
+  const p = (async () => {
+    try {
+      const { data, error } = await supabase.auth.getSession();
+      if (data.session) {
+        setHasAuthSession(true);
+        setIsOfflineMode(false);
+        return true;
+      }
+      if (error && isNetworkProblem(error)) return true; // just offline
+      setHasAuthSession(false);
+      lockSession();
+      return false;
+    } catch {
+      return true; // lock stolen / aborted: transient, don't log out
+    } finally {
+      refreshingRef.current = null;
     }
-    if (isNetworkProblem(error)) return true; // just offline
-    setHasAuthSession(false);
-    lockSession();
-    return false;
-  }, [lockSession]);
+  })();
+
+  refreshingRef.current = p;
+  return p;
+}, [lockSession]);
 
   // Refresh when the network returns or the tab becomes visible
   useEffect(() => {
@@ -217,16 +258,6 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, [shop, clearLastSeen]);
 
-  // Presence heartbeat
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setShop(current => {
-        if (current) pingLastSeen(current.id);
-        return current;
-      });
-    }, CHECK_INTERVAL);
-    return () => clearInterval(timer);
-  }, [pingLastSeen]);
 
   // Restore the shop from localStorage on load
   useEffect(() => {
@@ -262,6 +293,7 @@ export function ShopAuthProvider({ children }: { children: ReactNode }) {
     };
 
     if (!navigator.onLine) return tryOffline();
+    await supabase.auth.signOut({ scope: "local" }).catch(() => {});
 
     try {
       const { data, error } = await supabase.rpc("pos_login", {

@@ -1940,6 +1940,7 @@ const getExpiryInfo = (dateStr: string | null | undefined) => {
 export default function PosScan() {
   
   const { shop }  = useShopAuth();
+  const shopId    = shop?.id;
   const { theme } = useTheme();
   const { isOnline, pendingCount, refreshPendingCount } = useNetwork();
   const navigate  = useNavigate();
@@ -2065,13 +2066,22 @@ const formatBackdate = (iso: string) => {
     toastTimer.current = setTimeout(() => setToast(null), 3000);
   };
 
-  const [sourceShops, setSourceShops] = useState<string[]>([]);
-  useEffect(() => {
-    if (!shop || !isOnline) return;
-    supabase.rpc("get_shop_outsourced", { p_shop_id: shop.id }).then(({ data }) => {
-      setSourceShops([...new Set(((data || []) as any[]).map(r => String(r.source_shop_name).trim()))].sort());
-    });
-  }, [shop, isOnline]);
+  // 1. Outsourced source shops
+const [sourceShops, setSourceShops] = useState<string[]>([]);
+useEffect(() => {
+  if (!shopId || !isOnline) return;
+  let cancelled = false;
+  (async () => {
+    try {
+      const { data } = await supabase.rpc("get_shop_outsourced", { p_shop_id: shopId });
+      if (cancelled) return;
+      setSourceShops(
+        [...new Set(((data || []) as any[]).map(r => String(r.source_shop_name).trim()))].sort()
+      );
+    } catch {}
+  })();
+  return () => { cancelled = true; };
+}, [shopId, isOnline]);
 
   const { features } = useOwnerFeatures(shop?.owner_id);
   const canScan = features.scan_to_sell;
@@ -2351,23 +2361,26 @@ useEffect(() => {
     } catch {}
   }, [customersKey]);
 
-  
-
-  useEffect(() => {
-    if (!shop || !isOnline) return;
-    supabase
-      .from("shop_customers")
-      .select("id, name, phone")
-      .eq("shop_id", shop.id)
-      .order("name")
-      .then(({ data }) => {
-        if (!data) return;
-        setSavedCustomers(data as SavedCustomer[]);
-        if (customersKey) {
-          try { localStorage.setItem(customersKey, JSON.stringify(data)); } catch {}
-        }
-      });
-  }, [shop, isOnline, customersKey]);
+// 2. Saved customers
+useEffect(() => {
+  if (!shopId || !isOnline) return;
+  let cancelled = false;
+  (async () => {
+    try {
+      const { data } = await supabase
+        .from("shop_customers")
+        .select("id, name, phone")
+        .eq("shop_id", shopId)
+        .order("name");
+      if (cancelled || !data) return;
+      setSavedCustomers(data as SavedCustomer[]);
+      if (customersKey) {
+        try { localStorage.setItem(customersKey, JSON.stringify(data)); } catch {}
+      }
+    } catch {}
+  })();
+  return () => { cancelled = true; };
+}, [shopId, isOnline, customersKey]);
 
   const saveCustomItem = useCallback(async (
   name: string, unit: string, price: number
@@ -2805,18 +2818,20 @@ const recordOutsourced = async (agent: LocalAgent, saleRef: string) => {
   } catch {}
 };
 
-// retry queued entries whenever we're online
+// 3. Outsourced retry queue
 useEffect(() => {
-  if (!shop || !isOnline || !outsourcedKey) return;
+  if (!shopId || !isOnline || !outsourcedKey) return;
   (async () => {
-    let q: any[] = [];
-    try { q = JSON.parse(localStorage.getItem(outsourcedKey) || "[]"); } catch {}
-    if (q.length === 0) return;
-    const left: any[] = [];
-    for (const p of q) { if (!(await sendOutsourced(p))) left.push(p); }
-    try { localStorage.setItem(outsourcedKey, JSON.stringify(left)); } catch {}
+    try {
+      let q: any[] = [];
+      try { q = JSON.parse(localStorage.getItem(outsourcedKey) || "[]"); } catch {}
+      if (q.length === 0) return;
+      const left: any[] = [];
+      for (const p of q) { if (!(await sendOutsourced(p))) left.push(p); }
+      try { localStorage.setItem(outsourcedKey, JSON.stringify(left)); } catch {}
+    } catch {}
   })();
-}, [shop, isOnline, outsourcedKey]);
+}, [shopId, isOnline, outsourcedKey]);
 
 
   // ── submit sale ───────────────────────────────────────────────────────

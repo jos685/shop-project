@@ -15,7 +15,7 @@
     "@sentry/core": "^11.10.0",
     "@sentry/node": "^11.10.0",
     "@sentry/react": "^11.10.0",
-    "@supabase/supabase-js": "^2.99.3",
+    "@supabase/supabase-js": "^2.120.0",
     "@tanstack/react-query": "^5.108.7",
     "@tanstack/react-virtual": "^3.14.34",
     "antd": "^6.6.6",

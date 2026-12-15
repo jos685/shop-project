@@ -73,7 +73,7 @@ export function stockQueryOptions(shopId: string | undefined, cacheKey: string |
     enabled: !!shopId,
     initialData: () => (cacheKey ? readCache(cacheKey)?.products : undefined) as StockAlloc[] | undefined,
     initialDataUpdatedAt: 0,
-    staleTime: 5_000,
+    staleTime: 15_000,
     refetchOnMount: "always" as const,
     refetchOnWindowFocus: true,
     refetchInterval: 20_000,

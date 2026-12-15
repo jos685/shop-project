@@ -25,15 +25,45 @@ export function productImageUrl(raw: string | null | undefined): string | null {
   return `${SUPABASE_URL}/storage/v1/object/public/${raw}`;
 }
 const SUPABASE_ANON_KEY   = import.meta.env.VITE_SUPABASE_ANON_KEY    as string;
+const authAwareFetch: typeof fetch = (input, init) => {
+  const url =
+    typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (!url.includes("/auth/v1/")) return fetch(input, init);
 
-export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10_000);
+  init?.signal?.addEventListener("abort", () => ctrl.abort());
+  return fetch(input, { ...init, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+};
+
+let lockChain: Promise<unknown> = Promise.resolve();
+
+const inProcessLock = <R,>(
+  _name: string,
+  _acquireTimeout: number,
+  fn: () => Promise<R>
+): Promise<R> => {
+  const run = lockChain.then(fn, fn);
+  lockChain = run.catch(() => {});
+  return run;
+};
+
+export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  auth: { lock: inProcessLock },
+  global: { fetch: authAwareFetch },
+});
 
 
 // Bare anon client — never holds any auth session.
 // Used for shop_transactions inserts so they always go through as anon role,
 // matching the "anon insert shop_txns: with_check: true" policy.
 export const supabaseAnon = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-  auth: { autoRefreshToken: false, persistSession: false },
+  auth: {
+    storageKey: "sb-anon-noauth",   //  separate lock + storage
+    autoRefreshToken: false,
+    persistSession: false,
+    detectSessionInUrl: false,
+  },
 });
 
 
