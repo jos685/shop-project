@@ -2,18 +2,40 @@ import { createContext, useContext, useEffect, useState, useCallback, useRef } f
 import { getQueue, getMiscQueue, syncAll } from "../lib/offlineQueue";
 import { supabase } from "../lib/supabase";
 
+const SUPABASE_URL      = import.meta.env.VITE_SUPABASE_URL as string;
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
+
+// A real request. Any HTTP response, even an error one, means the server is reachable.
+async function probeConnection(timeoutMs = 4000): Promise<boolean> {
+  if (!navigator.onLine) return false;
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    await fetch(`${SUPABASE_URL}/auth/v1/health`, {
+      cache: "no-store", signal: ctrl.signal, headers: { apikey: SUPABASE_ANON_KEY },
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 const totalPending = () => getQueue().length + getMiscQueue().length;
 
 interface NetworkContextValue {
   isOnline: boolean;
   pendingCount: number;
   refreshPendingCount: () => void;
+  checkConnection: (immediate?: boolean) => Promise<boolean>;
 }
 
 const NetworkContext = createContext<NetworkContextValue>({
   isOnline: navigator.onLine,
   pendingCount: 0,
   refreshPendingCount: () => {},
+  checkConnection: async () => navigator.onLine,
 });
 
 export function useNetwork() {
@@ -79,29 +101,66 @@ export function NetworkProvider({ children }: { children: React.ReactNode }) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-        const onOnline = () => {
-      setIsOnline(true);
-      addToast("Connection restored.", "online");
-      // Delay sync by 1.5 seconds to allow ShopAuthContext to refresh the JWT first
-      setTimeout(() => {
-        runSync();
-      }, 1500);
-    };
-    const onOffline = () => {
-      setIsOnline(false);
-      addToast("You're offline — sales will be queued.", "offline");
-    };
-    window.addEventListener("online",  onOnline);
-    window.addEventListener("offline", onOffline);
-    return () => {
-      window.removeEventListener("online",  onOnline);
-      window.removeEventListener("offline", onOffline);
-    };
-  }, [addToast, runSync]);
+  const failsRef  = useRef(0);
+const onlineRef = useRef(navigator.onLine);
+
+const applyStatus = useCallback((online: boolean) => {
+  if (online === onlineRef.current) return;
+  onlineRef.current = online;
+  setIsOnline(online);
+  if (online) {
+    addToast("Connection restored.", "online");
+    setTimeout(runSync, 1500);   // let the JWT refresh first, as before
+  } else {
+    addToast("You're offline — sales will be queued.", "offline");
+  }
+}, [addToast, runSync]);
+
+// Two failed probes in a row are needed to go offline, so one blip doesn't flap the UI
+const checkConnection = useCallback(async (immediate = false) => {
+  const ok = await probeConnection();
+  if (ok) {
+    failsRef.current = 0;
+    applyStatus(true);
+  } else {
+    failsRef.current += 1;
+    if (immediate || failsRef.current >= 2 || !navigator.onLine) applyStatus(false);
+  }
+  return ok;
+}, [applyStatus]);
+
+useEffect(() => {
+  const onOnline  = () => { checkConnection(); };
+  const onOffline = () => { failsRef.current = 2; applyStatus(false); };
+  const onVisible = () => { if (document.visibilityState === "visible") checkConnection(); };
+
+  window.addEventListener("online", onOnline);
+  window.addEventListener("offline", onOffline);
+  document.addEventListener("visibilitychange", onVisible);
+
+  checkConnection(true);                                   // correct the initial state
+  const timer = setInterval(() => {
+    if (document.visibilityState === "visible") checkConnection();
+  }, 20_000);
+
+  return () => {
+    window.removeEventListener("online", onOnline);
+    window.removeEventListener("offline", onOffline);
+    document.removeEventListener("visibilitychange", onVisible);
+    clearInterval(timer);
+  };
+}, [checkConnection, applyStatus]);
+
+// Retry failed syncs while online
+useEffect(() => {
+  if (!isOnline || pendingCount === 0) return;
+  const t = setInterval(runSync, 30_000);
+  return () => clearInterval(t);
+}, [isOnline, pendingCount, runSync]);
+
 
   return (
-    <NetworkContext.Provider value={{ isOnline, pendingCount, refreshPendingCount }}>
+    <NetworkContext.Provider value={{ isOnline, pendingCount, refreshPendingCount, checkConnection }}>
       {children}
       {toasts.length > 0 && (
         <div style={{

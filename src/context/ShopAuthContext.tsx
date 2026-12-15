@@ -1,11 +1,13 @@
 import { createContext, useContext, useState, useEffect, useRef, useCallback } from "react";
 import { isAuthRetryableFetchError } from "@supabase/supabase-js";
-import { supabase } from "../lib/supabase";
+import { cachePosOfflineAuth, verifyPosOfflineCredentialsDetailed,
+         cacheOfflinePin, verifyOfflinePin, clearOfflinePin } from "../lib/offlineAuth";
+import { supabase, supabaseAnon } from "../lib/supabase";
 import type { ShopSession } from "../lib/supabase";
 import type { ReactNode } from "react";
-import { cachePosOfflineAuth, verifyPosOfflineCredentialsDetailed } from "../lib/offlineAuth";
 import { verifyPosPin } from "../lib/posPinAuth";
 import { useIdleTimeout, touchActivity, isIdleExpired } from "../hooks/useIdleTimeout";
+import * as Sentry from "@sentry/react";
 
 interface ShopAuthContextType {
   shop: ShopSession | null;
@@ -30,9 +32,18 @@ const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
 
 const isLockError = (e: unknown) =>
   e instanceof Error && (e.name === "AbortError" || /lock/i.test(e.message));
+ 
+// fetch never completed: no internet, DNS failure, or our own timeout
+const isFetchFailure = (e: any) =>
+  !e?.code && /failed to fetch|networkerror|load failed|network request failed|abort|timeout/i
+    .test(String(e?.message ?? e));
 
-const isNetworkProblem = (error: unknown) =>
-  !navigator.onLine || isAuthRetryableFetchError(error) || isLockError(error);
+    const isNetworkProblem = (error: unknown) =>
+  !navigator.onLine ||
+  isAuthRetryableFetchError(error) ||
+  isLockError(error) ||
+  (error as any)?.name === "FunctionsFetchError";
+
 
 export function ShopAuthProvider({ children }: { children: ReactNode }) {
   const [shop, setShop] = useState<ShopSession | null>(null);
@@ -134,29 +145,50 @@ useEffect(() => {
   useIdleTimeout(!!shop, lockSession);
 
   const signInWithPin = async (pin: string): Promise<string | null> => {
-    const result = await verifyPosPin(pin);
+  let result: Awaited<ReturnType<typeof verifyPosPin>>;
+  try {
+    result = await verifyPosPin(pin);
+  } catch {
+    result = { ok: false, reason: "network" } as any;   // treat a throw as "unreachable"
+  }
 
-    if (!result.ok) {
-      if (result.reason === "wrong_pin") return `Incorrect passcode. ${result.attemptsLeft} attempts left.`;
-      if (result.reason === "revoked") return "PIN no longer valid. Please sign in with password.";
-      return "Can't reach the server. Check your connection and try again.";
+  if (!result.ok) {
+    if (result.reason === "wrong_pin") return `Incorrect passcode. ${result.attemptsLeft} attempts left.`;
+    if (result.reason === "revoked") {
+      clearOfflinePin();                                // revocation wins as soon as we see it
+      return "PIN no longer valid. Please sign in with password.";
     }
 
-    const { error } = await supabase.auth.setSession({
-      access_token: result.accessToken,
-      refresh_token: result.refreshToken,
-    });
-    if (error) return "Sign in failed. Please try again.";
+    // Server unreachable: fall back to the PIN cached on this device
+    const off = await verifyOfflinePin(pin);
+    if (off.ok) {
+      localStorage.setItem(SESSION_KEY, JSON.stringify(off.session));
+      touchActivity();
+      setShop(off.session);
+      setIsOfflineMode(true);
+      return null;
+    }
+    if (off.reason === "wrong_pin") return `Incorrect passcode. ${off.attemptsLeft} attempts left.`;
+    if (off.reason === "locked")    return `Too many attempts. Try again in ${off.secondsLeft}s.`;
+    return "Can't reach the server. Sign in once with this PIN while online to enable offline sign-in.";
+  }
 
-    const shopSession = { ...result.shop, authProvisioned: true };
-    localStorage.setItem(SESSION_KEY, JSON.stringify(shopSession));
-    touchActivity();
-    setShop(shopSession);
-    setHasAuthSession(true);
-    setIsOfflineMode(false);
-    pingLastSeen(shopSession.id);
-    return null;
-  };
+  const { error } = await supabase.auth.setSession({
+    access_token: result.accessToken,
+    refresh_token: result.refreshToken,
+  });
+  if (error) return "Sign in failed. Please try again.";
+
+  const shopSession = { ...result.shop, authProvisioned: true };
+  localStorage.setItem(SESSION_KEY, JSON.stringify(shopSession));
+  cacheOfflinePin(pin, shopSession).catch(() => {});     // enables offline PIN next time
+  touchActivity();
+  setShop(shopSession);
+  setHasAuthSession(true);
+  setIsOfflineMode(false);
+  pingLastSeen(shopSession.id);
+  return null;
+};
 
   // ── Keep state in step with Supabase auth ──
   useEffect(() => {
@@ -280,33 +312,43 @@ const refreshAuthSession = useCallback((): Promise<boolean> => {
     shopCode: string,
     password: string
   ): Promise<string | null> => {
-    const tryOffline = async (): Promise<string | null> => {
-      const result = await verifyPosOfflineCredentialsDetailed(
-        businessCode.trim(), shopCode.trim(), password.trim()
-      );
-      if (!result.ok) return result.reason === "wrong_password" ? "offline_wrong_password" : "offline_no_cache";
-      localStorage.setItem(SESSION_KEY, JSON.stringify(result.session));
-      touchActivity();
-      setShop(result.session);
-      setIsOfflineMode(true);
-      return null;
-    };
+    
+  const tryOffline = async (): Promise<string | null> => {
+  const result = await verifyPosOfflineCredentialsDetailed(
+    businessCode.trim(), shopCode.trim(), password.trim()
+  );
+  if (!result.ok) {
+    switch (result.reason) {
+      case "wrong_password": return "offline_wrong_password";
+      case "wrong_shop":     return "offline_wrong_shop";
+      case "locked":         return `offline_locked:${result.secondsLeft}`;
+      default:               return "offline_no_cache";
+    }
+  }
+  localStorage.setItem(SESSION_KEY, JSON.stringify(result.session));
+  touchActivity();
+  setShop(result.session);
+  setIsOfflineMode(true);
+  return null;
+};
 
-    if (!navigator.onLine) return tryOffline();
-    await supabase.auth.signOut({ scope: "local" }).catch(() => {});
+   if (!navigator.onLine) return tryOffline();
 
-    try {
-      const { data, error } = await supabase.rpc("pos_login", {
-        p_business_code: businessCode.trim().toUpperCase(),
-        p_shop_code:     shopCode.trim().toUpperCase(),
-        p_password:      password.trim(),
-      });
+try {
+  const { data, error } = await supabaseAnon
+    .rpc("pos_login", {
+      p_business_code: businessCode.trim().toUpperCase(),
+      p_shop_code:     shopCode.trim().toUpperCase(),
+      p_password:      password.trim(),
+    })
+    .abortSignal(AbortSignal.timeout(8000));
 
-      if (error) {
-        if (!navigator.onLine) return tryOffline();
-        return error.message;
-      }
-      if (data?.error) return data.error;
+  if (error) {
+    if (!navigator.onLine || isFetchFailure(error)) return tryOffline();
+    return error.message;
+  }
+  if (data?.error) return data.error;
+
 
       const session: ShopSession = {
         id:        data.id,
@@ -324,6 +366,7 @@ const refreshAuthSession = useCallback((): Promise<boolean> => {
           email: shopEmail,
           password: password.trim(),
         });
+        if (signInErr && isAuthRetryableFetchError(signInErr)) throw signInErr;
 
         if (!signInErr) {
           const { data: { user } } = await supabase.auth.getUser();
@@ -334,13 +377,14 @@ const refreshAuthSession = useCallback((): Promise<boolean> => {
           console.warn("[ShopAuth] Sign-in failed, will provision:", signInErr.message);
         }
 
-        const { data: provData } = await supabase.functions.invoke("pos-provision-auth", {
+        const { data: provData, error: provErr } = await supabase.functions.invoke("pos-provision-auth", {
           body: {
             business_code: businessCode.trim(),
             shop_code:     shopCode.trim(),
             password:      password.trim(),
           },
         });
+        if (provErr && (provErr as any).name === "FunctionsFetchError") throw provErr;
         if (!provData?.success) return { message: provData?.error ?? "Auth provisioning failed" };
 
         const { error: retryErr } = await supabase.auth.signInWithPassword({
@@ -357,20 +401,34 @@ const refreshAuthSession = useCallback((): Promise<boolean> => {
       };
 
       const authErr = await ensureShopAuth();
-      // No session means no entry while online
-      if (authErr) return navigator.onLine ? authErr.message : tryOffline();
+      if (authErr) {
+        if (!navigator.onLine) return tryOffline();
+        console.error("[ShopAuth] auth setup failed:", authErr.message);
+        Sentry.captureMessage(`Login auth setup failed: ${authErr.message}`, "error");
+        return "system_error";
+      }
 
       const fullSession = { ...session, authProvisioned: true };
       localStorage.setItem(SESSION_KEY, JSON.stringify(fullSession));
-      await cachePosOfflineAuth(businessCode.trim(), shopCode.trim(), password.trim(), fullSession);
+
+      // A cache failure must never block a successful login
+      try {
+        await cachePosOfflineAuth(businessCode.trim(), shopCode.trim(), password.trim(), fullSession);
+      } catch (e) {
+        console.warn("[ShopAuth] couldn't cache offline credentials", e);
+      }
+
       touchActivity();
       setShop(fullSession);
       setIsOfflineMode(false);
       pingLastSeen(session.id);
       return null;
-    } catch {
-      return tryOffline();
-    }
+      } catch (e) {
+        if (isNetworkProblem(e) || isFetchFailure(e)) return tryOffline();
+        console.error("[ShopAuth] login failed unexpectedly", e);
+        Sentry.captureException(e);
+        return "unexpected_error";
+      }
   };
 
   return (

@@ -2,8 +2,10 @@
 import { supabase } from "./supabase";
 import { FunctionRegion } from "@supabase/supabase-js";
 import type { ShopSession } from "./supabase";
+import { cacheOfflinePin, clearOfflinePin } from "./offlineAuth";
 
 const STORAGE_KEY = "qashup_pos_device_pin";
+
 
 interface PosPinDevice {
   shopId: string;
@@ -56,7 +58,15 @@ export async function setupPosPin(shop: ShopSession, pin: string) {
   clearPosPin(); // retire any previous PIN on this browser
   const device: PosPinDevice = { shopId: shop.id, shopName: shop.name, shop, deviceId: data.deviceId, deviceSecret: data.deviceSecret };
   localStorage.setItem(STORAGE_KEY, JSON.stringify(device));
+  await cacheOfflinePin(pin, shop).catch(() => {});   // the PIN is known here, so cache it for offline use
 }
+
+// Rejects if the promise takes longer than `ms`. It stops waiting, but does not cancel the request.
+const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T> =>
+  Promise.race([
+    p,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
+  ]);
 
 export async function verifyPosPin(pin: string): Promise<PosPinResult> {
   const device = getPosPinData();
@@ -65,10 +75,21 @@ export async function verifyPosPin(pin: string): Promise<PosPinResult> {
     return { ok: false, reason: "revoked" };
   }
 
-  const { data, error } = await callPinAuth({
-    action: "login", pin, deviceId: device.deviceId, deviceSecret: device.deviceSecret,
-  });
+  // 1. The call, wrapped in a timeout
+  let res;
+  try {
+    res = await withTimeout(
+      callPinAuth({
+        action: "login", pin, deviceId: device.deviceId, deviceSecret: device.deviceSecret,
+      }),
+      10_000,   // long enough for an edge-function cold start
+    );
+  } catch {
+    return { ok: false, reason: "unavailable" };   // timed out or threw
+  }
 
+  // 2. Your original checks, unchanged
+  const { data, error } = res;
   if (error || !data) return { ok: false, reason: "unavailable" };
   if (data.error === "wrong_pin") return { ok: false, reason: "wrong_pin", attemptsLeft: data.attemptsLeft };
   if (data.error === "revoked") {
@@ -88,6 +109,7 @@ export function hasPosPin(shopId?: string): boolean {
 export function clearPosPin() {
   const device = getPosPinData();
   localStorage.removeItem(STORAGE_KEY);
+  clearOfflinePin();                       // the offline PIN dies with the device PIN
   if (device) {
     callPinAuth({ action: "remove", deviceId: device.deviceId, deviceSecret: device.deviceSecret }).catch(() => {});
   }

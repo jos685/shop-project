@@ -1942,7 +1942,7 @@ export default function PosScan() {
   const { shop }  = useShopAuth();
   const shopId    = shop?.id;
   const { theme } = useTheme();
-  const { isOnline, pendingCount, refreshPendingCount } = useNetwork();
+  const { isOnline, pendingCount, refreshPendingCount, checkConnection } = useNetwork();
   const navigate  = useNavigate();
   const width     = useWindowWidth();
   const location  = useLocation();   
@@ -2850,14 +2850,14 @@ useEffect(() => {
       ? grandTotal
       : Math.min(grandTotal, Math.max(0, Number(amountReceived) || 0));
     const saleDiscount = Math.max(0, grandTotal - amountReceivedNum);
-
+    const online = isOnline && (await checkConnection());
     // Persist the active agent so the dashboard can greet them by name
     if (shop?.id) {
       localStorage.setItem(`pos_last_agent_${shop.id}`, JSON.stringify({ name: verifiedAgent.name, id: verifiedAgent.agent_id }));
     }
 
     // Offline: queue the sale and proceed to success screen
-    if (!isOnline) {
+    if (!online) {
       enqueue({
         shopId:        shop!.id,
         ownerId:       shop!.owner_id,

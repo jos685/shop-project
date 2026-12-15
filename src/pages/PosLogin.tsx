@@ -11,6 +11,28 @@ import { useLoginTheme } from "../lib/loginThemes";
 
 
 
+function describeLoginError(code: string): { message: string; countsAsFailure: boolean } {
+  if (code.startsWith("offline_locked:")) {
+    return {
+      message: `Too many offline attempts. Try again in ${code.split(":")[1]}s.`,
+      countsAsFailure: false,
+    };
+  }
+  switch (code) {
+    case "offline_no_cache":
+      return { message: "No offline data on this device. Connect to the internet and sign in once first.", countsAsFailure: false };
+    case "offline_wrong_shop":
+      return { message: "This device was last set up for a different shop. Connect to the internet to sign in to this one.", countsAsFailure: false };
+    case "offline_wrong_password":
+    case "invalid_credentials":
+      return { message: "Invalid credentials. Please check your details and try again.", countsAsFailure: true };
+    case "system_error":
+      return { message: "We couldn't sign you in because of a server problem. Please try again in a moment.", countsAsFailure: false };
+    default:
+      return { message: "Something went wrong while signing in. Please try again.", countsAsFailure: false };
+  }
+}
+
 export default function PosLogin() {
   const { login } = useShopAuth();
   const { theme, toggleTheme } = useTheme();
@@ -96,15 +118,9 @@ export default function PosLogin() {
     setError("");
     const err = await login(businessCode, "SHP-" + shopSuffix.trim().toUpperCase(), password);
     if (err) {
-      if (err === "offline_no_cache") {
-        setError("No offline data found. Connect to the internet and sign in at least once before using offline mode on this device.");
-      } else if (err === "offline_wrong_password") {
-        security.onFailure();
-        setError("Invalid credentials. Please check your details and try again.");
-      } else {
-        security.onFailure();
-        setError("Invalid credentials. Please check your details and try again.");
-      }
+      const { message, countsAsFailure } = describeLoginError(err);
+      if (countsAsFailure) security.onFailure();
+      setError(message);
       setLoading(false);
       triggerShake();
     } else {
