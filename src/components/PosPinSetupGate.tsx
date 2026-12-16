@@ -2,29 +2,30 @@
 import { useState, useEffect } from "react";
 import { useShopAuth } from "../context/ShopAuthContext";
 import { hasPosPin } from "../lib/posPinAuth";
-import PosPinSetupModal from "../components/PosPinSetupModal"; 
+import { shouldAskForPin, snoozePinPrompt } from "../lib/pinPrompt";
+import PosPinSetupModal from "../components/PosPinSetupModal";
 
 export default function PosPinSetupGate() {
   const { shop, hasAuthSession } = useShopAuth();
   const [showPinSetup, setShowPinSetup] = useState(false);
+  const shopId = shop?.id;
 
   useEffect(() => {
-    const skipped = sessionStorage.getItem("skipped_pos_pin_setup");
-    
+    if (!shopId || !hasAuthSession) return;
     const timer = setTimeout(() => {
-      if (shop && hasAuthSession && !hasPosPin() && !skipped) {
-        setShowPinSetup(true);
-      }
+      // Checked at the last moment, so a dismissal made elsewhere is respected
+      if (shouldAskForPin(shopId)) setShowPinSetup(true);
     }, 1500);
-
     return () => clearTimeout(timer);
-  }, [shop, hasAuthSession]);
+  }, [shopId, hasAuthSession]);
 
   if (!shop || !hasAuthSession) return null;
 
   const handleClose = () => {
     setShowPinSetup(false);
-    sessionStorage.setItem("skipped_pos_pin_setup", "true");
+    // The modal also calls onClose after a successful setup. Only a real
+    // dismissal (no PIN saved) counts towards the snooze.
+    if (!hasPosPin()) snoozePinPrompt(shop.id);
   };
 
   return (
