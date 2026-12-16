@@ -21,6 +21,11 @@ function greeting() {
   return h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
 }
 
+function greetingEmoji() {
+  const h = new Date().getHours();
+  return h < 12 ? "☀️" : h < 17 ? "👋" : "🌙";
+}
+
 function fmtAmt(n: number) {
   return `KSh ${n.toLocaleString()}`;
 }
@@ -55,6 +60,38 @@ const NOTIF_META: Record<NotifType, { icon: string; color: string; bg: string; b
   tx_flagged:       { icon: "⚠️", color: "#fbbf24", bg: "rgba(251,191,36,0.1)",  border: "rgba(251,191,36,0.25)"  },
 };
 
+// ── "Seen" marker ─────────────────────────────────────────────
+// Stored per shop on this device. It holds a SERVER timestamp (the newest
+// notification the person has actually seen), never the phone's own clock,
+// so a phone with a wrong clock can't make old items look new again.
+const seenKey = (shopId: string) => `pos_notif_seen_${shopId}`;
+
+function getLastSeen(shopId: string): string {
+  try {
+    const v = localStorage.getItem(seenKey(shopId));
+    if (v) return v;
+    // First time on this device: start from now instead of treating the
+    // shop's entire history as "new" (that is where big counts like 25 came from).
+    const now = new Date().toISOString();
+    localStorage.setItem(seenKey(shopId), now);
+    return now;
+  } catch {
+    return new Date().toISOString();
+  }
+}
+
+function markSeen(shopId: string, list: { timestamp: string }[]) {
+  const stamps = list.map(n => n.timestamp).filter(Boolean);
+  if (stamps.length === 0) return;
+  const newest = stamps.reduce((a, b) => (new Date(b).getTime() > new Date(a).getTime() ? b : a));
+  try {
+    const cur = localStorage.getItem(seenKey(shopId));
+    if (!cur || new Date(newest).getTime() >= new Date(cur).getTime()) {
+      localStorage.setItem(seenKey(shopId), newest);
+    }
+  } catch { /* storage unavailable */ }
+}
+
 export default function TopNav() {
   const { shop, logout }      = useShopAuth();
   const { theme, toggleTheme } = useTheme();
@@ -62,10 +99,14 @@ export default function TopNav() {
   const width                 = useWindowWidth();
   const isMobile              = width < 640;
   const isTablet              = width >= 640 && width < 1024;
+  // Below 1024px the less-used buttons live in the avatar menu
+  const compact               = width < 1024;
 
   const [time,        setTime]        = useState(new Date());
   const [showLogout,  setShowLogout]  = useState(false);
-  const [alertCount,  setAlertCount]  = useState(0);
+  const [lowStockCount, setLowStockCount] = useState(0);   // the ⚠ pill, links to /pos/info
+  const [pendingCount,  setPendingCount]  = useState(0);   // requests waiting for the owner
+  const [menuOpen,      setMenuOpen]      = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   // Guard against stray touch events propagating from the login screen.
   const [logoutReady, setLogoutReady] = useState(false);
@@ -81,12 +122,17 @@ export default function TopNav() {
   const [unreadCount,   setUnreadCount]   = useState(0);
   const [panelOpen,     setPanelOpen]     = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
+  const menuRef  = useRef<HTMLDivElement>(null);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
     const stored = localStorage.getItem("shop_notif_sound_enabled");
     return stored === null ? true : stored === "true";
   });
   const audioCtxRef     = useRef<AudioContext | null>(null);
   const prevNotifIdsRef = useRef<Set<string> | null>(null); // null = haven't fetched yet
+  const panelOpenRef    = useRef(false);
+  const displayRef      = useRef<ShopNotif[]>([]);
+  displayRef.current    = displayNotifs;
+  useEffect(() => { panelOpenRef.current = panelOpen; }, [panelOpen]);
   
   const toggleSound = () => {
     setSoundEnabled(prev => {
@@ -133,7 +179,11 @@ export default function TopNav() {
       }
     } catch { /* audio blocked or unsupported — fail silently */ }
   }, [soundEnabled]);
-  
+  // fetchNotifications is long-lived, so it calls the chime through a ref
+  // (otherwise it keeps playing with the mute setting from when it was created)
+  const playChimeRef = useRef(playChime);
+  playChimeRef.current = playChime;
+
   useEffect(() => {
     const unlock = () => {
       try {
@@ -185,7 +235,8 @@ export default function TopNav() {
     const pendingRequests = (reqRes.data ?? []).filter(
       (r: { status: string }) => r.status === "pending"
     ).length;
-    setAlertCount(lowStock + pendingRequests);
+    setLowStockCount(lowStock);
+    setPendingCount(pendingRequests);
   }, [shop?.id]);
 
   useEffect(() => { fetchAlerts(); }, [fetchAlerts]);
@@ -193,7 +244,7 @@ export default function TopNav() {
   // ── Notification fetch ────────────────────────────────────────
   const fetchNotifications = useCallback(async () => {
     if (!shop?.id || !navigator.onLine) return;
-    const lastSeen = localStorage.getItem(`pos_notif_seen_${shop.id}`) ?? new Date(0).toISOString();
+    const lastSeen = getLastSeen(shop.id);
 
     const [allocRes, reqRes, txRes] = await Promise.all([
       supabase
@@ -287,7 +338,7 @@ export default function TopNav() {
         type:      "tx_flagged",
         title:     "Transaction Flagged",
         body:      `${t.product_name ?? "A transaction"} (${fmtAmt(t.amount)}) was flagged for review`,
-        timestamp: t.creaated_at,
+        timestamp: t.created_at,
       });
     });
 
@@ -296,12 +347,21 @@ export default function TopNav() {
     // Play chime if there are new notifications since last fetch
     if (prevNotifIdsRef.current) {  
     const hasNew = notifs.some(n => !prevNotifIdsRef.current!.has(n.id));
-    if (hasNew) playChime();
+    if (hasNew) playChimeRef.current();
     }
     prevNotifIdsRef.current = new Set(notifs.map(n => n.id));
 
-    setDisplayNotifs(notifs);
-    setUnreadCount(notifs.length);
+    if (panelOpenRef.current) {
+      // The panel is open: add anything new, but never replace the list the person is reading
+      setDisplayNotifs(prev => {
+        const have = new Set(prev.map(n => n.id));
+        const added = notifs.filter(n => !have.has(n.id));
+        return added.length ? [...added, ...prev] : prev;
+      });
+    } else {
+      setDisplayNotifs(notifs);
+      setUnreadCount(notifs.length);
+    }
   }, [shop?.id]);
   // Fetch on mount, then react to realtime changes instead of waiting on a
   // slow poll — this is what made the chime lag by minutes. A long interval
@@ -326,29 +386,33 @@ export default function TopNav() {
     return () => { supabase.removeChannel(ch); };
   }, [shop?.id, fetchNotifications]);
 
+  // Closing the panel marks everything shown in it as seen, then clears it
+  const closePanel = useCallback(() => {
+    if (shop?.id) markSeen(shop.id, displayRef.current);
+    setPanelOpen(false);
+    setDisplayNotifs([]);
+  }, [shop?.id]);
+
   // Close panel on outside click
   useEffect(() => {
     if (!panelOpen) return;
     const handler = (e: MouseEvent) => {
-      if (panelRef.current && !panelRef.current.contains(e.target as Node)) {
-        setPanelOpen(false);
-        setDisplayNotifs([]);
-      }
+      if (panelRef.current && !panelRef.current.contains(e.target as Node)) closePanel();
     };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
-  }, [panelOpen]);
+  }, [panelOpen, closePanel]);
 
   const handleBellClick = () => {
+    setMenuOpen(false);
     if (!panelOpen) {
       setPanelOpen(true);
       setUnreadCount(0);
-      if (shop?.id) {
-        localStorage.setItem(`pos_notif_seen_${shop.id}`, new Date().toISOString());
-      }
+      // Mark what is on screen as seen. Anything that arrives after this
+      // stays unread, which "now" could not guarantee.
+      if (shop?.id) markSeen(shop.id, displayRef.current);
     } else {
-      setPanelOpen(false);
-      setDisplayNotifs([]);
+      closePanel();
     }
   };
 
@@ -374,7 +438,50 @@ export default function TopNav() {
     });
   }, [refreshing]);
 
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setMenuOpen(false); };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
+  useEffect(() => { if (!compact) setMenuOpen(false); }, [compact]);
+
   if (!shop) return null;
+
+  const initials = shop.name?.slice(0, 2).toUpperCase() ?? "SH";
+  const ico = { width: 18, height: 18, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round" as const, strokeLinejoin: "round" as const };
+  const SunIcon  = () => (<svg {...ico}><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>);
+  const MoonIcon = () => (<svg {...ico}><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>);
+  const menuItem = (icon: React.ReactNode, label: string, onClick: () => void, opts?: { color?: string; badge?: number; disabled?: boolean }) => (
+    <button
+      role="menuitem"
+      className="tnav-btn"
+      disabled={opts?.disabled}
+      onClick={() => { setMenuOpen(false); onClick(); }}
+      style={{
+        width: "100%", display: "flex", alignItems: "center", gap: 12,
+        minHeight: 46, padding: "0 12px", background: "transparent", border: "none", borderRadius: 10,
+        color: opts?.color ?? theme.text.primary, fontFamily: theme.font.display, fontWeight: 600, fontSize: 14,
+        cursor: opts?.disabled ? "not-allowed" : "pointer", textAlign: "left", opacity: opts?.disabled ? 0.5 : 1,
+        WebkitTapHighlightColor: "transparent",
+      }}
+    >
+      <span style={{ display: "flex", width: 20, justifyContent: "center", flexShrink: 0 }}>{icon}</span>
+      <span style={{ flex: 1 }}>{label}</span>
+      {!!opts?.badge && (
+        <span style={{ minWidth: 20, height: 20, borderRadius: 10, padding: "0 6px", background: "#fbbf24", color: "#1c1917", fontSize: 11, fontWeight: 800, fontFamily: theme.font.mono, display: "flex", alignItems: "center", justifyContent: "center" }}>
+          {opts.badge}
+        </span>
+      )}
+    </button>
+  );
 
   return (
     <>
@@ -449,9 +556,31 @@ export default function TopNav() {
           />
 
           {/* Divider */}
-          <div style={{ width: 1, height: 32, background: theme.border.default, flexShrink: 0 }} />
+          {!(compact && isMobile) && (
+            <div style={{ width: 1, height: 32, background: theme.border.default, flexShrink: 0 }} />
+          )}
+
+          {/* Phone: short greeting beside the logo */}
+            {isMobile && (
+              <div style={{ minWidth: 0, lineHeight: 1.15 }}>
+                <div style={{
+                  fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted,
+                  letterSpacing: "0.08em", textTransform: "uppercase", whiteSpace: "nowrap",
+                }}>
+                  {greeting()} {greetingEmoji()}
+                </div>
+                <div style={{
+                  fontFamily: theme.font.display, fontWeight: 800, fontSize: 14,
+                  color: theme.text.primary, whiteSpace: "nowrap", overflow: "hidden",
+                  textOverflow: "ellipsis", maxWidth: 110,
+                }}>
+                  {shop.name}
+                </div>
+              </div>
+            )}
 
           {/* Avatar circle */}
+          {!compact && (
           <div
             onClick={() => navigate("/pos")}
             title="Go to dashboard"
@@ -478,6 +607,7 @@ export default function TopNav() {
           >
             {shop.name?.slice(0, 2).toUpperCase() ?? "SH"}
           </div>
+          )}
 
           {/* Stacked greeting + shop name — desktop only */}
           {!isMobile && (
@@ -491,7 +621,7 @@ export default function TopNav() {
                 lineHeight:    1.2,
                 whiteSpace:    "nowrap",
               }}>
-                {greeting()} 👋
+                {greeting()} {greetingEmoji()}
               </div>
               <div style={{
                 fontFamily:    theme.font.display,
@@ -541,10 +671,12 @@ export default function TopNav() {
             </div>
           )}
 
-          {/* Alert pill — low stock / pending requests */}
-          {alertCount > 0 && (
+          {/* Low-stock pill → /pos/info */}
+          {lowStockCount > 0 && (
             <button className="tnav-btn"
-              onClick={() => navigate(alertCount > 0 ? "/pos/info" : "/pos/requests")}
+              onClick={() => navigate("/pos/info")}
+              title={`${lowStockCount} product${lowStockCount === 1 ? "" : "s"} running low. Tap to view.`}
+              aria-label={`${lowStockCount} low stock`}
               style={{
                 display:    "flex", alignItems: "center", gap: 5,
                 padding:    "5px 11px",
@@ -558,7 +690,22 @@ export default function TopNav() {
                 cursor:     "pointer",
                 whiteSpace: "nowrap",
               }}>
-              ⚠ {alertCount}
+              ⚠ {lowStockCount}{!isMobile && " low stock"}
+            </button>
+          )}
+
+          {/* Pending requests pill — wide screens only (compact screens use the menu) */}
+          {!compact && pendingCount > 0 && (
+            <button className="tnav-btn"
+              onClick={() => navigate("/pos/requests")}
+              title="Requests waiting for the owner"
+              style={{
+                display: "flex", alignItems: "center", gap: 5, padding: "5px 11px",
+                background: "rgba(167,139,250,0.1)", border: "1px solid rgba(167,139,250,0.3)",
+                borderRadius: 50, color: "#a78bfa", fontFamily: theme.font.mono,
+                fontSize: 10, fontWeight: 600, cursor: "pointer", whiteSpace: "nowrap",
+              }}>
+              💬 {pendingCount} pending
             </button>
           )}
 
@@ -790,7 +937,7 @@ export default function TopNav() {
                   background:     theme.isDark ? "#0d1117" : "#ffffff",
                 }}>
                   <button
-                    onClick={() => { navigate("/pos/info"); setPanelOpen(false); setDisplayNotifs([]); }}
+                    onClick={() => { navigate("/pos/info"); closePanel(); }}
                     style={{
                       flex:       1,
                       padding:    "8px 0",
@@ -807,7 +954,7 @@ export default function TopNav() {
                     View Stock
                   </button>
                   <button
-                    onClick={() => { navigate("/pos/requests"); setPanelOpen(false); setDisplayNotifs([]); }}
+                    onClick={() => { navigate("/pos/requests"); closePanel(); }}
                     style={{
                       flex:       1,
                       padding:    "8px 0",
@@ -828,6 +975,9 @@ export default function TopNav() {
             )}
           </div>
 
+          {/* Wide screens keep the full row of buttons */}
+          {!compact && (
+            <>
           {/* Theme toggle */}
           <button className="tnav-btn"
             onClick={toggleTheme}
@@ -947,6 +1097,121 @@ export default function TopNav() {
             </svg>
             {!isMobile && "Sign Out"}
           </button>
+            </>
+          )}
+
+          {/* ── Avatar menu (below 1024px) ───────────────────── */}
+          {compact && (
+            <div style={{ position: "relative", flexShrink: 0 }} ref={menuRef}>
+              <button
+                className="tnav-btn"
+                onClick={() => { if (panelOpen) closePanel(); setMenuOpen(o => !o); }}
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                aria-label="Open menu"
+                title="Menu"
+                style={{
+                  position: "relative", display: "flex", alignItems: "center", gap: 3,
+                  padding: "3px 8px 3px 3px", borderRadius: 50, cursor: "pointer",
+                  background: menuOpen ? "rgba(6,182,212,0.15)" : theme.bg.card,
+                  border: menuOpen ? "1px solid rgba(6,182,212,0.45)" : `1px solid ${theme.border.default}`,
+                  WebkitTapHighlightColor: "transparent",
+                }}
+              >
+                <div style={{
+                  width: 32, height: 32, borderRadius: "50%",
+                  background: "linear-gradient(135deg,#06b6d4,#0891b2)",
+                  display: "flex", alignItems: "center", justifyContent: "center",
+                  fontFamily: theme.font.display, fontWeight: 800, fontSize: 12, color: "#fff",
+                }}>
+                  {initials}
+                </div>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke={theme.text.muted} strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round"
+                  style={{ transition: "transform 0.18s", transform: menuOpen ? "rotate(180deg)" : "none" }}>
+                  <polyline points="6 9 12 15 18 9"/>
+                </svg>
+                {pendingCount > 0 && !menuOpen && (
+                  <span style={{ position: "absolute", top: -2, right: -2, width: 11, height: 11, borderRadius: "50%", background: "#a78bfa", border: "2px solid " + (theme.isDark ? "#080c12" : "#ffffff") }} />
+                )}
+              </button>
+
+              {menuOpen && (
+                <div
+                  role="menu"
+                  style={{
+                    position: "fixed",
+                    top: isMobile ? `calc(${TOP_NAV_HEIGHT}px + env(safe-area-inset-top, 0px) + 8px)` : TOP_NAV_HEIGHT + 8,
+                    right: isMobile ? 8 : 16,
+                    width: "min(290px, calc(100vw - 16px))",
+                    background: theme.isDark ? "#0d1117" : "#ffffff",
+                    border: `1px solid ${theme.border.default}`,
+                    borderRadius: 16, padding: 8, zIndex: 200,
+                    boxShadow: theme.isDark ? "0 8px 32px rgba(0,0,0,0.6)" : "0 8px 32px rgba(0,0,0,0.14)",
+                    animation: "slideDown 0.18s ease",
+                  }}
+                >
+                  {/* Shop + appearance, at the top */}
+                  <div style={{ padding: "8px 12px 10px" }}>
+                    <div style={{ fontFamily: theme.font.display, fontWeight: 800, fontSize: 15, color: theme.text.primary, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {shop.name}
+                    </div>
+                    <div style={{ fontFamily: theme.font.mono, fontSize: 10, color: theme.text.muted, letterSpacing: "0.08em", textTransform: "uppercase", marginTop: 2 }}>
+                      Shop terminal
+                    </div>
+                  </div>
+
+                  <div role="group" aria-label="Appearance" style={{ display: "flex", gap: 4, padding: 4, margin: "0 4px 6px", borderRadius: 12, background: theme.isDark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.05)" }}>
+                    {([
+                      { dark: false, label: "Light", icon: <SunIcon /> },
+                      { dark: true,  label: "Dark",  icon: <MoonIcon /> },
+                    ]).map(m => {
+                      const active = theme.isDark === m.dark;
+                      return (
+                        <button
+                          key={m.label}
+                          aria-pressed={active}
+                          onClick={() => { if (!active) toggleTheme(); }}
+                          style={{
+                            flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 7,
+                            minHeight: 40, border: "none", borderRadius: 9, cursor: "pointer",
+                            background: active ? (theme.isDark ? "rgba(6,182,212,0.22)" : "#ffffff") : "transparent",
+                            boxShadow: active && !theme.isDark ? "0 1px 4px rgba(0,0,0,0.12)" : "none",
+                            color: active ? (theme.isDark ? "#67e8f9" : "#0e7490") : theme.text.muted,
+                            fontFamily: theme.font.display, fontWeight: 700, fontSize: 13,
+                            WebkitTapHighlightColor: "transparent",
+                          }}
+                        >
+                          {m.icon}{m.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div style={{ height: 1, background: theme.border.default, margin: "4px 8px" }} />
+
+                  {menuItem(
+                    <svg {...ico}><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>,
+                    "Requests", () => navigate("/pos/requests"), { badge: pendingCount },
+                  )}
+                  {menuItem(
+                    <svg {...ico}><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>,
+                    "Take a tour", () => window.dispatchEvent(new Event("shop:start-tour")),
+                  )}
+                  {menuItem(
+                    <svg {...ico}><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>,
+                    "Refresh", handleRefresh,
+                  )}
+
+                  <div style={{ height: 1, background: theme.border.default, margin: "4px 8px" }} />
+
+                  {menuItem(
+                    <svg {...ico}><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>,
+                    "Sign out", () => setShowLogout(true), { color: "#f87171", disabled: !logoutReady },
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

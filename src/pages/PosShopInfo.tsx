@@ -2100,6 +2100,13 @@ useEffect(() => {
             {tab === "pin" && (
               <div className="section" style={{ maxWidth: 600 }}>
                 <div style={{ background: theme.bg.card, border: `1px solid ${theme.border.default}`, borderRadius: 16, padding: 24 }}>
+
+                  
+                  {/* Optional: Show the shop name that will appear on the PIN screen */}
+                  <div style={{ marginTop: 24, padding: "12px 16px", background: "rgba(249,115,22,0.05)", border: "1px dashed rgba(249,115,22,0.3)", borderRadius: 10 }}>
+                     <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}> Greetings </div>
+                     <div style={{ fontSize: 14, fontWeight: 600, color: theme.text.primary }}>Welcome back, {shop?.name || "Shop"}</div>
+                  </div>
                   
                   <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", flexWrap: "wrap", gap: 16 }}>
                     <div>
@@ -2172,11 +2179,6 @@ useEffect(() => {
                     </div>
                   </div>
 
-                  {/* Optional: Show the shop name that will appear on the PIN screen */}
-                  <div style={{ marginTop: 24, padding: "12px 16px", background: "rgba(249,115,22,0.05)", border: "1px dashed rgba(249,115,22,0.3)", borderRadius: 10 }}>
-                     <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Preview Greeting</div>
-                     <div style={{ fontSize: 14, fontWeight: 600, color: theme.text.primary }}>Welcome back, {shop?.name || "Shop"}</div>
-                  </div>
 
                 </div>
               </div>
