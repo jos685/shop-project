@@ -2,7 +2,7 @@
 // Shows shop stock and assigned to shops so that agents can sell
 
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useLocation } from "react-router-dom";
+import { useLocation, useSearchParams } from "react-router-dom";
 import { useShopAuth } from "../context/ShopAuthContext";
 import { useTheme } from "../context/ThemeContext";
 import { useNetwork } from "../context/NetworkContext";
@@ -403,9 +403,14 @@ useEffect(() => {
   };
 }, [lightbox]);
 
-  const [tab,             setTab]             = useState<ActiveTab>("stock");
+  const [tab, setTab] = useState<ActiveTab>("stock");
 
-    const [isPinSet, setIsPinSet] = useState(false);
+  useEffect(() => {
+  const f = new URLSearchParams(location.search).get("filter");
+  if (f === "low" || f === "out") setTab("stock");
+}, [location.key, location.search]);
+
+  const [isPinSet, setIsPinSet] = useState(false);
   const [showPinModal, setShowPinModal] = useState(false);
 
   // Check if PIN is set when the component mounts or the tab changes
@@ -423,7 +428,19 @@ useEffect(() => {
   const [stockSearch, setStockSearch] = useState("");
   const [stockSort, setStockSort] = useState<"name" | "low" | "expiry">("name");
   const [restockRequested, setRestockRequested] = useState<Record<string, boolean>>({});
-  const [stockFilter, setStockFilter] = useState<"all" | "low" | "out">("all");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const filterParam = searchParams.get("filter");
+  const stockFilter: "all" | "low" | "out" =
+    filterParam === "low" || filterParam === "out" ? filterParam : "all";
+
+  const setStockFilter = (value: "all" | "low" | "out") => {
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev);
+      if (value === "all") next.delete("filter");
+      else next.set("filter", value);
+      return next;
+    }, { replace: true });
+  };
   const [restockSending, setRestockSending] = useState<Record<string, boolean>>({});
   const [restockError, setRestockError] = useState<string | null>(null);
 

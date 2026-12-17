@@ -5,6 +5,7 @@ import { useNavigate } from "react-router-dom";
 import { useShopAuth } from "../context/ShopAuthContext";
 import { useTheme } from "../context/ThemeContext";
 import { supabase } from "../lib/supabase";
+import { isLowStock } from "../lib/stock";
 
 function useWindowWidth() {
   const [w, setW] = useState(window.innerWidth);
@@ -117,6 +118,7 @@ export default function TopNav() {
     return () => clearTimeout(t);
   }, [shop?.id]);
 
+
   // ── Notification bell state ───────────────────────────────────
   const [displayNotifs, setDisplayNotifs] = useState<ShopNotif[]>([]);
   const [unreadCount,   setUnreadCount]   = useState(0);
@@ -228,10 +230,9 @@ export default function TopNav() {
         .eq("shop_id", shop.id),
       supabase.rpc("get_shop_requests", { p_shop_id: shop.id }),
     ]);
-    const lowStock = (allocRes.data ?? []).filter(
-      (a: { remaining: number; allocated: number }) =>
-        a.allocated > 0 && a.remaining / a.allocated < 0.2
-    ).length;
+    
+      const lowStock = (allocRes.data ?? []).filter(isLowStock).length;
+
     const pendingRequests = (reqRes.data ?? []).filter(
       (r: { status: string }) => r.status === "pending"
     ).length;
@@ -674,7 +675,7 @@ export default function TopNav() {
           {/* Low-stock pill → /pos/info */}
           {lowStockCount > 0 && (
             <button className="tnav-btn"
-              onClick={() => navigate("/pos/info")}
+              onClick={() => navigate("/pos/info?filter=low")}
               title={`${lowStockCount} product${lowStockCount === 1 ? "" : "s"} running low. Tap to view.`}
               aria-label={`${lowStockCount} low stock`}
               style={{
@@ -697,7 +698,7 @@ export default function TopNav() {
           {/* Pending requests pill — wide screens only (compact screens use the menu) */}
           {!compact && pendingCount > 0 && (
             <button className="tnav-btn"
-              onClick={() => navigate("/pos/requests")}
+              onClick={() => navigate("/pos/requests?status=pending")}
               title="Requests waiting for the owner"
               style={{
                 display: "flex", alignItems: "center", gap: 5, padding: "5px 11px",
@@ -954,7 +955,7 @@ export default function TopNav() {
                     View Stock
                   </button>
                   <button
-                    onClick={() => { navigate("/pos/requests"); closePanel(); }}
+                    onClick={() => { navigate("/pos/requests?tab=requests"); closePanel(); }}
                     style={{
                       flex:       1,
                       padding:    "8px 0",
@@ -1191,7 +1192,7 @@ export default function TopNav() {
 
                   {menuItem(
                     <svg {...ico}><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>,
-                    "Requests", () => navigate("/pos/requests"), { badge: pendingCount },
+                    "Requests", () => navigate("/pos/requests?tab=requests"), { badge: pendingCount },
                   )}
                   {menuItem(
                     <svg {...ico}><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>,

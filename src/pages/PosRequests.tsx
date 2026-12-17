@@ -16,8 +16,10 @@ import { useWindowWidth } from "../features/activity/shared/useWindowWidth";
 import RequestsTab from "../features/activity/requests/RequestsTab";
 import ExpensesTab from "../features/activity/expenses/ExpensesTab";
 import CreditTab from "../features/activity/credit/CreditTab";
+import { useSearchParams } from "react-router-dom"
 
 type ActiveTab = "requests" | "expenses" | "credit" | "outsourced";
+const TAB_KEYS: readonly ActiveTab[] = ["credit", "expenses", "outsourced", "requests"];
 
 export default function PosRequests() {
   const { theme } = useTheme();
@@ -29,7 +31,21 @@ export default function PosRequests() {
   const queuedItems = useMiscQueue();             // offline-queued requests + expenses
   const counts      = useActivityCounts(shop?.id);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>("credit");
+  const [searchParams, setSearchParams] = useSearchParams();
+const tabParam = searchParams.get("tab") as ActiveTab | null;
+const activeTab: ActiveTab =
+  tabParam && TAB_KEYS.includes(tabParam) ? tabParam
+  : searchParams.has("status") ? "requests"
+  : "credit";
+
+  const setActiveTab = (key: ActiveTab) => {
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev);
+      next.set("tab", key);
+      if (key !== "requests") next.delete("status");
+      return next;
+    }, { replace: true });
+  };
   const [agents, setAgents]       = useState<ShopAgent[]>([]);
 
   // ── Agents (PIN-free list; cached so offline entry still shows them) ──
@@ -56,12 +72,12 @@ export default function PosRequests() {
 
   useEffect(() => { fetchAgents(); }, [fetchAgents]);
 
-  const tabs: { key: ActiveTab; label: string }[] = [
-    { key: "credit",     label: `📝 Credit (${counts.openCredit})` },
-    { key: "expenses",   label: `💸 Expenses (${counts.expenses})` },
-    { key: "outsourced", label: `🏬 Outsourced (${counts.outsourced})` },
-    { key: "requests",   label: `📋 Requests${counts.pendingRequests > 0 ? ` (${counts.pendingRequests})` : ""}` },
-  ];
+  const tabs: { key: ActiveTab; icon: string; label: string; count: number; showZero: boolean }[] = [
+  { key: "credit",     icon: "📝", label: "Credit",     count: counts.openCredit,      showZero: true  },
+  { key: "expenses",   icon: "💸", label: "Expenses",   count: counts.expenses,        showZero: true  },
+  { key: "outsourced", icon: "🏬", label: "Outsourced", count: counts.outsourced,      showZero: true  },
+  { key: "requests",   icon: "📋", label: "Requests",   count: counts.pendingRequests, showZero: false },
+   ];
 
   return (
     <div style={{ minHeight: "100vh", background: theme.bg.base, color: theme.text.primary, fontFamily: theme.font.body }}>
@@ -80,13 +96,76 @@ export default function PosRequests() {
           </div>
         </div>
 
-        <div style={{ display: "flex", overflowX: "auto", gap: 0 }}>
-          {tabs.map(t => (
-            <button key={t.key} onClick={() => setActiveTab(t.key)}
-              style={{ padding: isMobile ? "12px 14px" : "14px 20px", border: "none", borderBottom: `2px solid ${activeTab === t.key ? theme.accent.cyan : "transparent"}`, background: "transparent", color: activeTab === t.key ? theme.accent.cyan : theme.text.muted, fontFamily: theme.font.mono, fontSize: isMobile ? 11 : 12, cursor: "pointer", fontWeight: activeTab === t.key ? 600 : 400, whiteSpace: "nowrap", flexShrink: 0 }}>
-              {t.label}
-            </button>
-          ))}
+        <div
+          style={{
+            display: isMobile ? "grid" : "flex",
+            gridTemplateColumns: isMobile ? "repeat(4, minmax(0, 1fr))" : undefined,
+            margin: isMobile ? "0 -10px" : 0,
+            overflowX: isMobile ? "visible" : "auto",
+          }}
+        >
+          {tabs.map(t => {
+            const active = activeTab === t.key;
+            const showCount = t.count > 0 || t.showZero;
+
+            return (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => setActiveTab(t.key)}
+                aria-current={active ? "page" : undefined}
+                style={{
+                  display: "flex",
+                  flexDirection: isMobile ? "column" : "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: isMobile ? 5 : 8,
+                  minWidth: 0,
+                  padding: isMobile ? "10px 2px" : "14px 20px",
+                  border: "none",
+                  borderBottom: `2px solid ${active ? theme.accent.cyan : "transparent"}`,
+                  background: "transparent",
+                  color: active ? theme.accent.cyan : theme.text.muted,
+                  fontFamily: theme.font.mono,
+                  fontSize: isMobile ? 10 : 12,
+                  fontWeight: active ? 600 : 400,
+                  cursor: "pointer",
+                  whiteSpace: "nowrap",
+                  flexShrink: 0,
+                  WebkitTapHighlightColor: "transparent",
+                }}
+              >
+                <span style={{ position: "relative", fontSize: isMobile ? 19 : 14, lineHeight: 1 }}>
+                  {t.icon}
+                  {isMobile && showCount && (
+                    <span style={{
+                      position: "absolute",
+                      top: -6,
+                      left: "calc(100% - 4px)",
+                      minWidth: 17,
+                      height: 17,
+                      padding: "0 4px",
+                      boxSizing: "border-box",
+                      borderRadius: 99,
+                      background: active ? theme.accent.cyan : theme.text.muted,
+                      color: theme.bg.base,
+                      fontSize: 9,
+                      fontWeight: 700,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}>
+                      {t.count > 99 ? "99+" : t.count}
+                    </span>
+                  )}
+                </span>
+                <span>
+                  {t.label}
+                  {!isMobile && showCount && ` (${t.count})`}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </div>
 

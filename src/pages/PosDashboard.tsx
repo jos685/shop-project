@@ -6,6 +6,7 @@ import { useTheme } from "../context/ThemeContext";
 import { useNetwork } from "../context/NetworkContext";
 import { supabase, productImageUrl } from "../lib/supabase";
 import { getQueue } from "../lib/offlineQueue";
+import { isLowStock } from "../lib/stock";
 
 const fmt = (n: number) => `KSh ${n.toLocaleString()}`;
 
@@ -119,7 +120,7 @@ async function fetchCore(shopId: string) {
           return {
             ...emptyCore,
             stockCount: products.length,
-            lowCount: products.filter((a: any) => a.allocated > 0 && a.remaining / a.allocated < 0.2).length,
+            lowCount: products.filter(isLowStock).length,
             stockRows: [...products].sort(byLowest).slice(0, 7)
               .map((a: any) => ({ name: a.product?.name || "—", remaining: a.remaining, allocated: a.allocated, attributes: a.product?.attributes })),
           };
@@ -200,7 +201,7 @@ async function fetchCore(shopId: string) {
       return { hour: h, label: hourLabel(h), count: hTxs.length, revenue: sum(hTxs, t => t.amount) };
     }),
     stockCount: allocs.length,
-    lowCount: allocs.filter(a => a.allocated > 0 && a.remaining / a.allocated < 0.2).length,
+    lowCount: allocs.filter(isLowStock).length,
     stockRows: [...allocs].sort(byLowest).slice(0, 7)
       .map(a => ({ name: a.product?.name || "—", remaining: a.remaining, allocated: a.allocated, attributes: a.product?.attributes })),
     pendingReqs: reqRes.count ?? 0,
@@ -396,14 +397,14 @@ const recentLoading = coreQ.isPending || recentQ.data === undefined;
     { key: "requests", icon: "📋", label: "REQUESTS", col: theme.accent.cyan,
       value: String(pendingReqs),
       sub: pendingReqs > 0 ? "Needs reply" : "No pending",
-      onClick: () => navigate("/pos/requests") },
+      onClick: () => navigate(pendingReqs > 0 ? "/pos/requests?tab=requests&status=pending" : "/pos/requests?tab=requests") },
 
 
 
     { key: "alerts",   icon: lowCount > 0 ? "⚠️" : "✅", label: "ALERTS", col: lowCount > 0 ? "#fbbf24" : "#34d399",
       value: String(lowCount),
       sub: lowCount > 0 ? "Low stock" : "Stock OK",
-      onClick: () => navigate("/pos/info", { state: { tab: "stock" } }) },
+      onClick: () => navigate(lowCount > 0 ? "/pos/info?filter=low" : "/pos/info") },
     ...(queuedCount > 0
       ? [{ key: "queued", icon: "⏳", label: "QUEUED", col: "#fbbf24",
           value: String(queuedCount),
@@ -627,10 +628,7 @@ const recentLoading = coreQ.isPending || recentQ.data === undefined;
                     {returnsAmt > 0 && <span style={{ color: "#f87171", marginLeft: 6 }}>↩ -{hideSales ? MASK : fmt(returnsAmt)} returned</span>}
                   </div>
                 </div>
-                <button onClick={() => navigate("/pos/info", { state: { tab: "expenses" } })}
-                  style={{ background: "none", border: "none", color: theme.accent.cyan, fontFamily: theme.font.mono, fontSize: 11, cursor: "pointer", padding: 0 }}>
-                  Expenses →
-                </button>
+               
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {rows.map(r => {
@@ -655,6 +653,7 @@ const recentLoading = coreQ.isPending || recentQ.data === undefined;
         {/* ── Recent transactions ── */}
         <div className="section" ref={recentRef} style={{ animationDelay: "0.22s" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+            
             <div style={{ fontSize: 10, fontFamily: theme.font.mono, color: theme.text.muted, textTransform: "uppercase", letterSpacing: "0.08em" }}>Recent Transactions</div>
             <button onClick={() => navigate("/pos/transactions")}
               style={{ background: "none", border: "none", color: theme.accent.cyan, fontFamily: theme.font.mono, fontSize: 10, cursor: "pointer", padding: 0 }}>
